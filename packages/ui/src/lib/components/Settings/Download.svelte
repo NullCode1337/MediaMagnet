@@ -8,6 +8,7 @@
   import {
     backendAutoUpdateSetting,
     preserveMtimeSetting,
+    resumeFailedSetting,
     userAgentSetting,
   } from "$lib/components/Settings/parts/fields";
   import { DEFAULT_CONFIG } from "@mediamagnet/api";
@@ -113,6 +114,7 @@
             ? [{ type: "custom" as const, node: downloadPathRow }]
             : []),
           userAgentSetting(config, update),
+          ...(isDesktop ? [resumeFailedSetting(config, update)] : []),
         ],
       },
       {

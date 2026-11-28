@@ -10,6 +10,7 @@
   } from "@mediamagnet/api";
 
   import { Button } from "$lib/components/ui/button";
+  import * as Dialog from "$lib/components/ui/dialog";
   import Input from "$lib/components/ui/input/input.svelte";
 
   import { Clipboard, Play, Plus } from "@lucide/svelte";
@@ -46,6 +47,9 @@
   let tasks = $state<DownloadTask[]>([]);
   let history = $state<HistoryItem[]>([]);
   const cancelled = new Map<string, string>();
+
+  let failedOpen = $state(false);
+  let failedUrls = $state<string[]>([]);
 
   let anyDownloading = $derived(tasks.some((t) => t.isDownloading));
   let headlessProgress = $derived(
@@ -189,7 +193,35 @@
     }
   }
 
+  /** Offers the URLs that failed before the last desktop restart. */
+  async function checkFailedDownloads() {
+    if (transport.kind !== "desktop" || !transport.pendingFailedDownloads) return;
+    try {
+      const urls = await transport.pendingFailedDownloads();
+      if (urls.length === 0) return;
+      failedUrls = urls;
+      failedOpen = true;
+    } catch (err) {
+      console.error("[MediaMagnet] failed to load failed downloads:", err);
+    }
+  }
+
+  async function resolveFailedDownloads(download: boolean) {
+    const urls = failedUrls;
+    failedOpen = false;
+    try {
+      if (download && urls.length > 0) await addTasks(urls, {});
+    } finally {
+      try {
+        await transport.clearFailedDownloads?.();
+      } catch (err) {
+        console.error("[MediaMagnet] failed to clear failed downloads:", err);
+      }
+    }
+  }
+
   onMount(restoreJobs);
+  onMount(checkFailedDownloads);
 
   async function pasteOrDownload() {
     if (!urlInput) {
@@ -476,6 +508,54 @@
   {/if}
 
   <AddTask bind:open={addTaskOpen} {addTasks} />
+
+  <Dialog.Root bind:open={failedOpen}>
+    <Dialog.Content class="sm:max-w-2xl gap-0 bg-sidebar">
+      <Dialog.Header class="pb-4">
+        <Dialog.Title class="pr-10 text-base font-bold">
+          Resume failed downloads?
+        </Dialog.Title>
+        <Dialog.Description class="text-sm text-muted-foreground">
+          {failedUrls.length} download{failedUrls.length === 1 ? "" : "s"} failed
+          before the last restart. Download {failedUrls.length === 1
+            ? "it"
+            : "them"} now?
+        </Dialog.Description>
+      </Dialog.Header>
+
+      <div
+        class="max-h-64 select-text overflow-y-auto rounded-xl bg-muted/50 px-3 py-2.5 scrollbar-thin"
+      >
+        <ul class="flex flex-col gap-1.5">
+          {#each failedUrls as url (url)}
+            <li
+              class="break-all font-mono text-xs leading-relaxed text-foreground"
+            >
+              {url}
+            </li>
+          {/each}
+        </ul>
+      </div>
+
+      <Dialog.Footer
+        class="mt-5 gap-2 border-t-0 bg-transparent mx-0 mb-0 p-0"
+      >
+        <Button
+          variant="outline"
+          class="rounded-xl cursor-pointer"
+          onclick={() => resolveFailedDownloads(false)}
+        >
+          Don't download
+        </Button>
+        <Button
+          class="rounded-xl cursor-pointer"
+          onclick={() => resolveFailedDownloads(true)}
+        >
+          Download {failedUrls.length === 1 ? "it" : "all"}
+        </Button>
+      </Dialog.Footer>
+    </Dialog.Content>
+  </Dialog.Root>
 
   {#if uiState.headless}
     <div class="relative flex items-center justify-center h-full w-full">

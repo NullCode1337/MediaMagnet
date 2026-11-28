@@ -5,6 +5,7 @@ pub mod cookies;
 pub mod download;
 pub mod error;
 pub mod events;
+pub mod failed;
 pub mod files;
 pub mod host;
 pub mod policy;

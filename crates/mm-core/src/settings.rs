@@ -28,6 +28,7 @@ pub struct Settings {
     pub user_agent: String,
     pub preserve_mtime: bool,
     pub auto_update_backends: bool,
+    pub resume_failed_downloads: bool,
 
     // yt-dlp backend options
     pub yt_format: String,
@@ -69,6 +70,7 @@ impl Default for Settings {
             user_agent: String::new(),
             preserve_mtime: false,
             auto_update_backends: false,
+            resume_failed_downloads: false,
             dark_mode: true,
             amoled_mode: false,
             accent_hue: 298,
@@ -130,6 +132,7 @@ const KNOWN_KEYS: &[&str] = &[
     "user_agent",
     "preserve_mtime",
     "auto_update_backends",
+    "resume_failed_downloads",
     "yt_format",
     "yt_recode_format",
     "yt_output_template",
@@ -154,6 +157,7 @@ pub const DESKTOP_ONLY_KEYS: &[&str] = &[
     "clear_cookies_on_exit",
     "download_path",
     "auto_update_backends",
+    "resume_failed_downloads",
 ];
 
 pub fn is_desktop_only(key: &str) -> bool {
@@ -170,6 +174,7 @@ fn field_type(key: &str) -> Option<Type> {
         | "clear_cookies_on_exit"
         | "preserve_mtime"
         | "auto_update_backends"
+        | "resume_failed_downloads"
         | "yt_embed_thumbnail"
         | "yt_embed_subs"
         | "yt_restrict_filenames" => Some(Type::Bool),
@@ -510,4 +515,5 @@ pub fn force_desktop_fields(next: &mut Settings, current: &Settings) {
     next.clear_cookies_on_exit = current.clear_cookies_on_exit;
     next.download_path = current.download_path.clone();
     next.auto_update_backends = current.auto_update_backends;
+    next.resume_failed_downloads = current.resume_failed_downloads;
 }

@@ -115,6 +115,8 @@ export function createDesktopTransport(): Transport {
     cancel: (id, url) =>
       invoke("cancel_download", { downloadId: id, url }),
     cancelAll: () => invoke("cancel_all_downloads"),
+    pendingFailedDownloads: () => invoke<string[]>("pending_failed_downloads"),
+    clearFailedDownloads: () => invoke("clear_failed_downloads"),
 
     settings: () => invoke<AnyConfig>("settings", { action: "check" }),
     updateSettings: (config) =>

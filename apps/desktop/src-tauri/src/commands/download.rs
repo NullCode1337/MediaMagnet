@@ -63,3 +63,15 @@ pub async fn cancel_download(
 pub async fn cancel_all_downloads(app: State<'_, App>) -> Result<(), String> {
     app.engine.cancel_all().await.map_err(|e| e.to_string())
 }
+
+#[tauri::command]
+pub fn pending_failed_downloads(app: State<'_, App>) -> Vec<String> {
+    app.engine.pending_failed_downloads()
+}
+
+#[tauri::command]
+pub fn clear_failed_downloads(app: State<'_, App>) -> Result<(), String> {
+    app.engine
+        .clear_failed_downloads()
+        .map_err(|e| e.to_string())
+}

@@ -35,6 +35,7 @@ export interface Config {
   user_agent: string;
   preserve_mtime: boolean;
   auto_update_backends: boolean;
+  resume_failed_downloads: boolean;
 
   // yt-dlp
   yt_format: string;
@@ -65,6 +66,7 @@ export const DESKTOP_ONLY_KEYS = [
   "clear_cookies_on_exit",
   "download_path",
   "auto_update_backends",
+  "resume_failed_downloads",
 ] as const satisfies readonly (keyof Config)[];
 
 export type DesktopOnlyKey = (typeof DESKTOP_ONLY_KEYS)[number];
@@ -105,6 +107,7 @@ export const DEFAULT_CONFIG: Config = {
   user_agent: "",
   preserve_mtime: false,
   auto_update_backends: false,
+  resume_failed_downloads: false,
 
   yt_format: "bv*+ba/b",
   yt_recode_format: "",

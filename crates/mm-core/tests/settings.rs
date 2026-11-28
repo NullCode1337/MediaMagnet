@@ -30,6 +30,7 @@ fn force_desktop_fields_restores_local_values() {
         always_on_top: true,
         download_path: "/etc".into(),
         auto_update_backends: true,
+        resume_failed_downloads: true,
         user_agent: "x".into(),
         ..Settings::default()
     };
@@ -37,6 +38,7 @@ fn force_desktop_fields_restores_local_values() {
     assert!(!incoming.always_on_top);
     assert_eq!(incoming.download_path, "");
     assert!(!incoming.auto_update_backends);
+    assert!(!incoming.resume_failed_downloads);
     assert_eq!(incoming.user_agent, "x");
 }
 

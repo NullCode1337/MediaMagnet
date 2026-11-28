@@ -154,6 +154,7 @@ pub struct Engine {
     sink: SharedEventSink,
     downloads: Mutex<HashMap<String, ActiveDownload>>,
     retained: Mutex<HashMap<String, RetainedJob>>,
+    failed_lock: Mutex<()>,
     semaphore: tokio::sync::Semaphore,
 }
 
@@ -173,6 +174,7 @@ impl Engine {
             sink,
             downloads: Mutex::new(HashMap::new()),
             retained: Mutex::new(HashMap::new()),
+            failed_lock: Mutex::new(()),
             semaphore: tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS),
         })
     }
@@ -191,6 +193,31 @@ impl Engine {
 
     pub fn cookies_dir(&self) -> PathBuf {
         self.app_data_dir.join("cookies")
+    }
+
+    fn failed_downloads_path(&self) -> PathBuf {
+        self.app_data_dir.join(crate::failed::FAILED_DOWNLOADS_FILE)
+    }
+
+    pub fn pending_failed_downloads(&self) -> Vec<String> {
+        if !self.settings().resume_failed_downloads {
+            return Vec::new();
+        }
+        crate::failed::read(&self.failed_downloads_path())
+    }
+
+    pub fn clear_failed_downloads(&self) -> Result<()> {
+        crate::failed::clear(&self.failed_downloads_path())
+    }
+
+    fn record_failed_url(&self, url: &str) {
+        if !self.settings().resume_failed_downloads {
+            return;
+        }
+        let _guard = self.failed_lock.lock();
+        if let Err(e) = crate::failed::append(&self.failed_downloads_path(), url) {
+            eprintln!("[MediaMagnet] Could not save failed download {url}: {e}");
+        }
     }
 
     pub fn runtime(&self) -> &ToolRuntime {
@@ -624,6 +651,7 @@ impl Engine {
                     file,
                 },
                 Err(e) => {
+                    self.record_failed_url(&request.url);
                     self.emit(CoreEvent::DownloadError {
                         id,
                         value: format!("Cookie error: {e}"),
@@ -658,6 +686,7 @@ impl Engine {
         let prepared = match self.apply_download_args(&request.url, backend, &spec).await {
             Ok(prepared) => prepared,
             Err(e) => {
+                self.record_failed_url(&request.url);
                 self.emit(CoreEvent::DownloadError {
                     id,
                     value: e.to_string(),
@@ -813,6 +842,8 @@ impl Engine {
                 id,
                 files: finished_files,
             });
+        } else if !succeeded && !detached {
+            self.record_failed_url(&request.url);
         }
     }
 
@@ -1628,7 +1659,8 @@ pub fn ytdlp_challenge(error: String, challenge_failed: bool) -> String {
     if !challenge_failed {
         return error;
     }
-    let hint = "hint: YouTube's JavaScript challenge could not be solved; update yt-dlp and yt-dlp-ejs";
+    let hint =
+        "hint: YouTube's JavaScript challenge could not be solved; update yt-dlp and yt-dlp-ejs";
     if error.trim().is_empty() {
         hint.to_string()
     } else {

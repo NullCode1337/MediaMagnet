@@ -95,6 +95,20 @@ export function preserveMtimeSetting(
   };
 }
 
+
+export function resumeFailedSetting(
+  config: Config,
+  update: ConfigPatch,
+): SwitchItem {
+  return {
+    type: "switch",
+    id: "resume_failed_downloads",
+    label: "Retry Failed Downloads on launch",
+    value: config.resume_failed_downloads,
+    onchange: (v: boolean) => update({ resume_failed_downloads: v }),
+  };
+}
+
 export function backendAutoUpdateSetting(
   config: Config,
   update: ConfigPatch,

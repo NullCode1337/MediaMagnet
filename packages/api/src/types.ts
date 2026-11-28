@@ -102,6 +102,10 @@ export interface Transport extends Environment {
   saveJobFiles?(id: string, files: string[]): Promise<void>;
   /** Jobs the host still tracks, so a reloaded browser can rebuild its list. */
   listJobs?(): Promise<ActiveJob[]>;
+  /** URLs kept from downloads that failed before the last desktop restart. */
+  pendingFailedDownloads?(): Promise<string[]>;
+  /** Forgets the saved failed-download URLs. */
+  clearFailedDownloads?(): Promise<void>;
 
   // settings
   settings(): Promise<AnyConfig>;
