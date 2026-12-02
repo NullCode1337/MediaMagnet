@@ -167,62 +167,26 @@
         <div
           class="flex-1 overflow-y-auto bg-background px-4 pt-1 pb-28 space-y-6"
         >
-          <div>
-            <p class="text-xs text-muted-foreground font-bold px-1 ml-2 mb-2">
-              Configuration
-            </p>
-            <div
-              class="rounded-2xl overflow-hidden bg-accent/40 divide-y divide-border/60"
-            >
-              {#each CONFIG_TABS as tab (tab.id)}
-                <button
-                  onclick={() => openTab(tab.id)}
-                  class="w-full flex items-center gap-5 px-5 py-6 text-sm text-accent-foreground hover:bg-accent/80 active:bg-accent transition-colors cursor-pointer"
-                >
-                  <tab.icon size={20} class="text-muted-foreground shrink-0" />
-                  <span class="font-medium">{tab.label}</span>
-                </button>
-              {/each}
+          {#each TABS as group (group.label)}
+            <div>
+              <p class="text-xs text-muted-foreground font-bold px-1 ml-2 mb-2">
+                {group.label === "Backends" ? "Backend" : group.label}
+              </p>
+              <div
+                class="rounded-2xl overflow-hidden bg-accent/40 divide-y divide-border/60"
+              >
+                {#each group.tabs as tab (tab.id)}
+                  <button
+                    onclick={() => openTab(tab.id)}
+                    class="w-full flex items-center gap-5 px-5 py-6 text-sm text-accent-foreground hover:bg-accent/80 active:bg-accent transition-colors cursor-pointer"
+                  >
+                    <tab.icon size={20} class="text-muted-foreground shrink-0" />
+                    <span class="font-medium">{tab.label}</span>
+                  </button>
+                {/each}
+              </div>
             </div>
-          </div>
-
-          <div>
-            <p class="text-xs text-muted-foreground font-bold px-1 ml-2 mb-2">
-              Backend
-            </p>
-            <div
-              class="rounded-2xl overflow-hidden bg-accent/40 divide-y divide-border/60"
-            >
-              {#each BACKEND_TABS as tab (tab.id)}
-                <button
-                  onclick={() => openTab(tab.id)}
-                  class="w-full flex items-center gap-5 px-5 py-6 text-sm text-accent-foreground hover:bg-accent/80 active:bg-accent transition-colors cursor-pointer"
-                >
-                  <tab.icon size={20} class="text-muted-foreground shrink-0" />
-                  <span class="font-medium">{tab.label}</span>
-                </button>
-              {/each}
-            </div>
-          </div>
-
-          <div>
-            <p class="text-xs text-muted-foreground font-bold px-1 ml-2 mb-2">
-              About
-            </p>
-            <div
-              class="rounded-2xl overflow-hidden bg-accent/40 divide-y divide-border/60"
-            >
-              {#each ABOUT_TABS as tab (tab.id)}
-                <button
-                  onclick={() => openTab(tab.id)}
-                  class="w-full flex items-center gap-5 px-5 py-6 text-sm text-accent-foreground hover:bg-accent/80 active:bg-accent transition-colors cursor-pointer"
-                >
-                  <tab.icon size={20} class="text-muted-foreground shrink-0" />
-                  <span class="font-medium">{tab.label}</span>
-                </button>
-              {/each}
-            </div>
-          </div>
+          {/each}
         </div>
       {:else}
         <div class="flex flex-col">

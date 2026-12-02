@@ -288,24 +288,14 @@
   onMount(restorePendingDownloads);
 
   async function pasteOrDownload() {
-    if (!urlInput) {
-      try {
-        const clipboardText = (await transport.readClipboard())?.trim();
-        await startDownload(clipboardText);
-        urlInput = "";
-      } catch (err) {
-        await transport.notify(err instanceof Error ? err.message : String(err));
-        urlInputEl?.focus();
-      }
-    } else {
-      try {
-        await startDownload(urlInput);
-        urlInput = "";
-      } catch (err) {
-        await transport.notify(
-          err instanceof Error ? err.message : String(err),
-        );
-      }
+    const fromClip = !urlInput;
+    try {
+      const src = fromClip ? (await transport.readClipboard())?.trim() : urlInput;
+      await startDownload(src);
+      urlInput = "";
+    } catch (err) {
+      await transport.notify(err instanceof Error ? err.message : String(err));
+      if (fromClip) urlInputEl?.focus();
     }
   }
 

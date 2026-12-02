@@ -7,10 +7,7 @@ export function bindTransport(next: Transport) {
   current = next;
 }
 
-/**
- * The active transport. Components import this rather than a Tauri or HTTP
- * module, so the same UI code runs in the desktop app and the browser.
- */
+/** Active transport bridge shared across desktop and browser UI. */
 export const transport: Transport = new Proxy({} as Transport, {
   get(_target, key) {
     if (!current) throw new Error("transport used before bindTransport()");

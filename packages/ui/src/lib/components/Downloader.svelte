@@ -112,25 +112,25 @@
     }
   }
 
+  function joinRoot(root: string, file: string, dirOnly = false): string {
+    const sep = root.includes("\\") ? "\\" : "/";
+    const base = root.replace(/[\\/]+$/, "");
+    const parts = file.split(/[\\/]/).filter((p) => p && p !== ".");
+    if (dirOnly) {
+      if (parts.length <= 1) return base;
+      parts.pop();
+    }
+    return [base, ...parts].join(sep);
+  }
+
   async function openItemFolder(item: HistoryItem) {
     try {
       const root = await transport.downloadRoot();
       const files = item.files ?? [];
-      const sep = root.includes("\\") ? "\\" : "/";
-      const base = root.replace(/[\\/]+$/, "");
-      const relative = (files[0] ?? "")
-        .split(/[\\/]/)
-        .filter((part) => part && part !== ".");
-
-      let path = base;
-      if (files.length === 1 && relative.length) {
-        path = [base, ...relative].join(sep);
-      } else if (relative.length > 1) {
-        relative.pop();
-        path = [base, ...relative].join(sep);
-      } else if (files.length === 0) {
-        path = root;
-      }
+      const path =
+        files.length === 0
+          ? root
+          : joinRoot(root, files[0] ?? "", files.length > 1);
       await transport.openPath(path);
     } catch (err) {
       toast.error("Failed to open path: " + err);
@@ -140,12 +140,7 @@
   async function openFile(file: string) {
     try {
       const root = await transport.downloadRoot();
-      const sep = root.includes("\\") ? "\\" : "/";
-      const base = root.replace(/[\\/]+$/, "");
-      const relative = file
-        .split(/[\\/]/)
-        .filter((part) => part && part !== ".");
-      await transport.openPath([base, ...relative].join(sep));
+      await transport.openPath(joinRoot(root, file));
     } catch (err) {
       toast.error("Failed to open file: " + err);
     }

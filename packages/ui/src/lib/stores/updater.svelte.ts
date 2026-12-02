@@ -9,10 +9,7 @@ function messageOf(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-/**
- * Desktop-only self-update state. The SPA is served by a server, so it has no
- * bundle of its own to replace and never checks.
- */
+/** Desktop-only self-update state (the browser SPA never self-updates). */
 class Updater {
   status = $state<UpdateStatus>("idle");
   info = $state<UpdateInfo | null>(null);

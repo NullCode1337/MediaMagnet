@@ -69,11 +69,7 @@ function isAccentKind(value: unknown): value is AccentKind {
   return value === "hue" || value === "black" || value === "white";
 }
 
-/**
- * Coerces whatever the backend sent into a complete `Config`. A server answer omits
- * desktop-only keys; those surface as `missing` issues, which the caller can tell
- * apart from a genuine corruption via `isDesktopKey`.
- */
+/** Coerces a backend payload into a full `Config` (missing desktop keys surface as `missing`). */
 export function normalizeConfig(raw: unknown): {
   config: Config;
   issues: FieldIssue[];
