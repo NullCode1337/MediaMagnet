@@ -1,7 +1,13 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
 use mm_core::download::{
     contains_separator, is_youtube, long_dir, matching_cookie, mtime_flag, recode_args, too_long,
     url_host_is, with_warnings, ytdlp_challenge, ytdlp_cookie_retry, Backend, JobCookie,
 };
+use mm_core::events::{CoreEvent, EventSink, SharedEventSink};
+use mm_core::runtime::{RuntimeConfig, ToolRuntime};
+use mm_core::{DownloadRequest, DownloadState, Engine, Policy};
 
 fn cookie(domain: &str, content: &str) -> JobCookie {
     JobCookie {
@@ -177,4 +183,254 @@ fn output_templates_cannot_escape_the_job_directory() {
     assert!(contains_separator("%(title)s/%(id)s.%(ext)s"));
     assert!(contains_separator("..\\evil.%(ext)s"));
     assert!(contains_separator("C:evil.%(ext)s"));
+}
+
+#[derive(Default)]
+struct RecordingSink {
+    events: Mutex<Vec<CoreEvent>>,
+}
+
+impl RecordingSink {
+    fn snapshot(&self) -> Vec<CoreEvent> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl EventSink for RecordingSink {
+    fn emit(&self, event: CoreEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+fn test_temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "mm-download-test-{tag}-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn engine_with_fake_ytdlp(root: &Path, sink: SharedEventSink, probe_sleep_secs: f32) -> Arc<Engine> {
+    let config = root.join("config");
+    let data = root.join("data");
+    let overlay = root.join("overlay");
+    let ytdlp_pkg = overlay.join("yt_dlp");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&ytdlp_pkg).unwrap();
+
+    std::fs::write(ytdlp_pkg.join("__init__.py"), "__version__ = '2026.1.1'\n").unwrap();
+    std::fs::write(
+        ytdlp_pkg.join("__main__.py"),
+        format!(
+            "import sys, time\n\
+             args = sys.argv[1:]\n\
+             if '--version' in args:\n\
+                 print('2026.1.1')\n\
+                 sys.exit(0)\n\
+             if '--no-download' in args:\n\
+                 if '--print' in args and 'title' in args:\n\
+                     time.sleep({probe_sleep_secs})\n\
+                     print('title')\n\
+                 sys.exit(0)\n\
+             time.sleep(30)\n"
+        ),
+    )
+    .unwrap();
+
+    let python = which::which("python3").expect("python3 required for download tests");
+    let runtime = Arc::new(ToolRuntime::new(RuntimeConfig {
+        bundled_tools_dir: None,
+        overlay_dir: Some(overlay),
+        python_path: Some(python),
+    }));
+    Engine::new(runtime, config, data, Policy::desktop(), sink)
+}
+
+#[tokio::test]
+async fn cancel_unknown_job_emits_no_events() {
+    let root = test_temp_dir("cancel-unknown");
+    let sink = Arc::new(RecordingSink::default());
+    let engine = engine_with_fake_ytdlp(&root, sink.clone(), 0.0);
+
+    engine.cancel("nonexistent").await.unwrap();
+    assert!(sink.snapshot().is_empty());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn cancel_active_download_twice_emits_cancelled_once() {
+    let root = test_temp_dir("cancel-twice");
+    let sink = Arc::new(RecordingSink::default());
+    let engine = engine_with_fake_ytdlp(&root, sink.clone(), 0.0);
+    let out_dir = root.join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let id = "job-cancel-twice".to_string();
+    let job = tokio::spawn({
+        let engine = engine.clone();
+        let id = id.clone();
+        async move {
+            engine
+                .run_job(DownloadRequest {
+                    id,
+                    url: "https://example.com/video".into(),
+                    backend: Some(Backend::YtDlp),
+                    base_dir: out_dir,
+                    settings: None,
+                    cookies: None,
+                    overrides: None,
+                })
+                .await;
+        }
+    });
+
+    // Wait until the child process is registered as active.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !engine.active_ids().iter().any(|active| active == &id) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for active job"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let (r1, r2) = tokio::join!(engine.cancel(&id), engine.cancel(&id));
+    r1.unwrap();
+    r2.unwrap();
+    job.await.unwrap();
+
+    let events = sink.snapshot();
+    let cancel_errors = events
+        .iter()
+        .filter(|e| matches!(e, CoreEvent::DownloadError { id: eid, value } if eid == &id && value.to_lowercase().contains("cancelled")))
+        .count();
+    let cancel_states = events
+        .iter()
+        .filter(|e| matches!(e, CoreEvent::DownloadState { id: eid, state: DownloadState::Cancelled } if eid == &id))
+        .count();
+    let finished = events
+        .iter()
+        .filter(|e| matches!(e, CoreEvent::DownloadFinished { id: eid, .. } if eid == &id))
+        .count();
+
+    assert_eq!(cancel_errors, 1, "events: {:?}", events);
+    assert_eq!(cancel_states, 1, "events: {:?}", events);
+    assert_eq!(finished, 0, "events: {:?}", events);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn cancel_in_flight_job_before_spawn_emits_once_and_aborts() {
+    let root = test_temp_dir("cancel-inflight");
+    let sink = Arc::new(RecordingSink::default());
+    let engine = engine_with_fake_ytdlp(&root, sink.clone(), 1.0);
+    let out_dir = root.join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let id = "job-cancel-inflight".to_string();
+    let job = tokio::spawn({
+        let engine = engine.clone();
+        let id = id.clone();
+        async move {
+            engine
+                .run_job(DownloadRequest {
+                    id,
+                    url: "https://example.com/video".into(),
+                    backend: None,
+                    base_dir: out_dir,
+                    settings: None,
+                    cookies: None,
+                    overrides: None,
+                })
+                .await;
+        }
+    });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !engine.active_ids().iter().any(|active| active == &id) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for in-flight job"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    engine.cancel(&id).await.unwrap();
+    engine.cancel(&id).await.unwrap();
+    job.await.unwrap();
+
+    let events = sink.snapshot();
+    let cancel_errors = events
+        .iter()
+        .filter(|e| matches!(e, CoreEvent::DownloadError { id: eid, value } if eid == &id && value.to_lowercase().contains("cancelled")))
+        .count();
+    let cancel_states = events
+        .iter()
+        .filter(|e| matches!(e, CoreEvent::DownloadState { id: eid, state: DownloadState::Cancelled } if eid == &id))
+        .count();
+    let started = events
+        .iter()
+        .filter(|e| matches!(e, CoreEvent::DownloadStarted { id: eid } if eid == &id))
+        .count();
+    let finished = events
+        .iter()
+        .filter(|e| matches!(e, CoreEvent::DownloadFinished { id: eid, .. } if eid == &id))
+        .count();
+
+    assert_eq!(cancel_errors, 1, "events: {:?}", events);
+    assert_eq!(cancel_states, 1, "events: {:?}", events);
+    assert_eq!(started, 0, "events: {:?}", events);
+    assert_eq!(finished, 0, "events: {:?}", events);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn skipped_non_original_emits_state_finished_without_download_finished() {
+    let root = test_temp_dir("skip-non-original");
+    let sink = Arc::new(RecordingSink::default());
+    let engine = engine_with_fake_ytdlp(&root, sink.clone(), 0.0);
+    let out_dir = root.join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let id = "job-skip".to_string();
+    engine
+        .run_job(DownloadRequest {
+            id: id.clone(),
+            url: "https://didg.example/ls.i/sample".into(),
+            backend: None,
+            base_dir: out_dir,
+            settings: None,
+            cookies: None,
+            overrides: None,
+        })
+        .await;
+
+    let events = sink.snapshot();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            CoreEvent::DownloadState {
+                id: eid,
+                state: DownloadState::Finished
+            } if eid == &id
+        )),
+        "expected DownloadState::Finished, got {:?}",
+        events
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, CoreEvent::DownloadFinished { id: eid, .. } if eid == &id)),
+        "did not expect DownloadFinished, got {:?}",
+        events
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
 }

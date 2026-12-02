@@ -616,7 +616,9 @@ export function createHttpTransport(
               requestedJobs.delete(String(event.id ?? ""));
             } else if (
               event.type === "download-state" &&
-              (event.value === "cancelled" || event.value === "failed")
+              (event.value === "cancelled" ||
+                event.value === "failed" ||
+                event.value === "finished")
             ) {
               requestedJobs.delete(String(event.id ?? ""));
             }

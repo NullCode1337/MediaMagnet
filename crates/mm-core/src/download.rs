@@ -146,6 +146,22 @@ struct RetainedJob {
     outputs: Arc<Mutex<Vec<String>>>,
 }
 
+struct CancelGuard {
+    engine: Arc<Engine>,
+    id: String,
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.engine.cancelling.lock() {
+            guard.remove(&self.id);
+        }
+        if let Ok(mut guard) = self.engine.cancelled.lock() {
+            guard.remove(&self.id);
+        }
+    }
+}
+
 pub struct Engine {
     runtime: Arc<ToolRuntime>,
     config_dir: PathBuf,
@@ -154,6 +170,8 @@ pub struct Engine {
     sink: SharedEventSink,
     downloads: Mutex<HashMap<String, ActiveDownload>>,
     retained: Mutex<HashMap<String, RetainedJob>>,
+    cancelling: Mutex<HashSet<String>>,
+    cancelled: Mutex<HashSet<String>>,
     failed_lock: Mutex<()>,
     pending_lock: Mutex<()>,
     semaphore: tokio::sync::Semaphore,
@@ -175,6 +193,8 @@ impl Engine {
             sink,
             downloads: Mutex::new(HashMap::new()),
             retained: Mutex::new(HashMap::new()),
+            cancelling: Mutex::new(HashSet::new()),
+            cancelled: Mutex::new(HashSet::new()),
             failed_lock: Mutex::new(()),
             pending_lock: Mutex::new(()),
             semaphore: tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS),
@@ -608,6 +628,13 @@ impl Engine {
         Ok((cmd, cookies_applied))
     }
 
+    fn is_cancelled(&self, id: &str) -> bool {
+        self.cancelled
+            .lock()
+            .map(|guard| guard.contains(id))
+            .unwrap_or(false)
+    }
+
     /// Runs a complete download job, emitting events as it goes. Never fails: failures
     /// are reported on the event stream, matching the desktop commands' contract.
     pub async fn run_job(self: &Arc<Self>, request: DownloadRequest) {
@@ -615,13 +642,23 @@ impl Engine {
         if let Ok(mut guard) = self.retained.lock() {
             guard.remove(&id);
         }
+        if let Ok(mut guard) = self.cancelled.lock() {
+            guard.remove(&id);
+        }
+        if let Ok(mut guard) = self.cancelling.lock() {
+            guard.insert(id.clone());
+        }
+        let _flight = CancelGuard {
+            engine: self.clone(),
+            id: id.clone(),
+        };
         let lc = request.url.to_lowercase();
 
         if lc.contains("didg") && lc.contains("ls.i") && !lc.contains("original") {
             self.status(&id, "Skipped: Not original version");
-            self.emit(CoreEvent::DownloadFinished {
+            self.emit(CoreEvent::DownloadState {
                 id,
-                files: Vec::new(),
+                state: DownloadState::Finished,
             });
             return;
         }
@@ -644,6 +681,9 @@ impl Engine {
                 return;
             }
         };
+        if self.is_cancelled(&id) {
+            return;
+        }
         self.status(&id, "Starting...");
 
         let base = request.settings.clone().unwrap_or_else(|| self.settings());
@@ -689,6 +729,9 @@ impl Engine {
             Some(backend) => (backend, None),
             None => self.identify(&request.url, &spec).await,
         };
+        if self.is_cancelled(&id) {
+            return;
+        }
 
         // yt-dlp rejected the link; if gallery-dl cannot handle it either, the
         // yt-dlp reason is the one worth showing.
@@ -702,6 +745,9 @@ impl Engine {
         let prepared = match self.apply_download_args(&request.url, backend, &spec).await {
             Ok(prepared) => prepared,
             Err(e) => {
+                if self.is_cancelled(&id) {
+                    return;
+                }
                 self.record_failed_url(&request.url);
                 self.emit(CoreEvent::DownloadError {
                     id,
@@ -710,6 +756,9 @@ impl Engine {
                 return;
             }
         };
+        if self.is_cancelled(&id) {
+            return;
+        }
 
         let mut succeeded = true;
         let mut detached = false;
@@ -728,6 +777,10 @@ impl Engine {
         {
             Ok(DownloadOutcome::Finished(files)) => finished_files = files,
             Ok(DownloadOutcome::Detached) => detached = true,
+            Err(e) if self.is_cancelled(&id) => {
+                let _ = e;
+                detached = true;
+            }
             Err(e) => {
                 let err = e.to_string();
                 let gdl = backend == Backend::GalleryDl && long_dir(&err);
@@ -764,6 +817,7 @@ impl Engine {
                             {
                                 Ok(DownloadOutcome::Finished(files)) => finished_files = files,
                                 Ok(DownloadOutcome::Detached) => detached = true,
+                                Err(_) if self.is_cancelled(&id) => detached = true,
                                 Err(e) => {
                                     println!(
                                         "[MediaMagnet] Download failed with shorter filenames ({}): {}",
@@ -780,6 +834,7 @@ impl Engine {
                                 }
                             }
                         }
+                        Err(_) if self.is_cancelled(&id) => detached = true,
                         Err(e) => {
                             self.emit(CoreEvent::DownloadError {
                                 id: id.clone(),
@@ -818,6 +873,7 @@ impl Engine {
                             {
                                 Ok(DownloadOutcome::Finished(files)) => finished_files = files,
                                 Ok(DownloadOutcome::Detached) => detached = true,
+                                Err(_) if self.is_cancelled(&id) => detached = true,
                                 Err(e) => {
                                     println!(
                                         "[MediaMagnet] Download failed without cookies ({}): {}",
@@ -834,6 +890,7 @@ impl Engine {
                                 }
                             }
                         }
+                        Err(_) if self.is_cancelled(&id) => detached = true,
                         Err(e) => {
                             self.emit(CoreEvent::DownloadError {
                                 id: id.clone(),
@@ -851,6 +908,10 @@ impl Engine {
                     succeeded = false;
                 }
             }
+        }
+
+        if self.is_cancelled(&id) {
+            return;
         }
 
         if succeeded && !detached {
@@ -912,22 +973,39 @@ impl Engine {
             0
         };
 
+        if self.is_cancelled(&id) {
+            return Ok(DownloadOutcome::Detached);
+        }
+
         let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
 
         let stdout = child.stdout.take().ok_or("missing stdout")?;
         let stderr = child.stderr.take().ok_or("missing stderr")?;
 
-        self.downloads.lock().map_err(|_| Error::Lock)?.insert(
-            id.clone(),
-            ActiveDownload {
-                child,
-                backend,
-                base_dir: base_dir.to_path_buf(),
-                url: link.to_string(),
-                spec,
-                outputs: output_files.clone(),
-            },
-        );
+        let mut cancelled_child: Option<tokio::process::Child> = None;
+        {
+            let mut guard = self.downloads.lock().map_err(|_| Error::Lock)?;
+            if self.is_cancelled(&id) {
+                cancelled_child = Some(child);
+            } else {
+                guard.insert(
+                    id.clone(),
+                    ActiveDownload {
+                        child,
+                        backend,
+                        base_dir: base_dir.to_path_buf(),
+                        url: link.to_string(),
+                        spec,
+                        outputs: output_files.clone(),
+                    },
+                );
+            }
+        }
+        if let Some(mut child) = cancelled_child {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Ok(DownloadOutcome::Detached);
+        }
 
         let mut out_reader = BufReader::new(stdout).lines();
         let mut err_reader = BufReader::new(stderr).lines();
@@ -1434,8 +1512,33 @@ impl Engine {
     }
 
     pub async fn cancel(&self, id: &str) -> Result<()> {
-        let entry = self.downloads.lock().map_err(|_| Error::Lock)?.remove(id);
-        let retained = self.retained.lock().map_err(|_| Error::Lock)?.remove(id);
+        let (entry, retained, should_emit) = {
+            let mut downloads = self.downloads.lock().map_err(|_| Error::Lock)?;
+            let mut retained_map = self.retained.lock().map_err(|_| Error::Lock)?;
+            let cancelling = self.cancelling.lock().map_err(|_| Error::Lock)?;
+            let mut cancelled = self.cancelled.lock().map_err(|_| Error::Lock)?;
+
+            let entry = downloads.remove(id);
+            let retained = retained_map.remove(id);
+            let running = cancelling.contains(id);
+
+            let should_emit = if entry.is_some() || retained.is_some() {
+                if running {
+                    cancelled.insert(id.to_string());
+                }
+                true
+            } else if running {
+                cancelled.insert(id.to_string())
+            } else {
+                false
+            };
+
+            (entry, retained, should_emit)
+        };
+
+        if !should_emit {
+            return Ok(());
+        }
 
         if let Some(mut entry) = entry {
             let _ = entry.child.kill().await;
@@ -1480,13 +1583,26 @@ impl Engine {
     }
 
     pub async fn cancel_all(&self) -> Result<()> {
-        let children: Vec<(String, ActiveDownload)> = {
-            let mut guard = self.downloads.lock().map_err(|_| Error::Lock)?;
-            guard.drain().collect()
-        };
-        let paused: Vec<(String, RetainedJob)> = {
-            let mut guard = self.retained.lock().map_err(|_| Error::Lock)?;
-            guard.drain().collect()
+        let (children, paused, pending) = {
+            let mut downloads = self.downloads.lock().map_err(|_| Error::Lock)?;
+            let mut retained_map = self.retained.lock().map_err(|_| Error::Lock)?;
+            let cancelling = self.cancelling.lock().map_err(|_| Error::Lock)?;
+            let mut cancelled = self.cancelled.lock().map_err(|_| Error::Lock)?;
+
+            let children: Vec<(String, ActiveDownload)> = downloads.drain().collect();
+            let paused: Vec<(String, RetainedJob)> = retained_map.drain().collect();
+            for (id, _) in &children {
+                if cancelling.contains(id) {
+                    cancelled.insert(id.clone());
+                }
+            }
+            let pending: Vec<String> = cancelling
+                .iter()
+                .filter(|id| !children.iter().any(|(cid, _)| cid == *id))
+                .filter(|id| cancelled.insert((*id).clone()))
+                .cloned()
+                .collect();
+            (children, paused, pending)
         };
 
         for (id, mut entry) in children {
@@ -1539,14 +1655,37 @@ impl Engine {
             });
         }
 
+        for id in pending {
+            self.emit(CoreEvent::DownloadError {
+                id: id.clone(),
+                value: "Download cancelled".into(),
+            });
+            self.emit(CoreEvent::DownloadState {
+                id,
+                state: DownloadState::Cancelled,
+            });
+        }
+
         Ok(())
     }
 
     pub fn active_ids(&self) -> Vec<String> {
-        self.downloads
-            .lock()
-            .map(|guard| guard.keys().cloned().collect())
-            .unwrap_or_default()
+        let Ok(downloads) = self.downloads.lock() else {
+            return Vec::new();
+        };
+        let Ok(cancelling) = self.cancelling.lock() else {
+            return downloads.keys().cloned().collect();
+        };
+        let Ok(cancelled) = self.cancelled.lock() else {
+            return downloads.keys().cloned().collect();
+        };
+        let mut ids: Vec<String> = downloads.keys().cloned().collect();
+        for id in cancelling.iter() {
+            if !cancelled.contains(id) && !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids
     }
 }
 

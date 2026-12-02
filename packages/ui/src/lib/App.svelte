@@ -47,7 +47,8 @@
 
   let tasks = $state<DownloadTask[]>([]);
   let history = $state<HistoryItem[]>([]);
-  const cancelled = new Map<string, string>();
+  const cancelled = new Map<string, { url: string; task?: DownloadTask }>();
+  const cancelling = new Set<string>();
 
   let failedOpen = $state(false);
   let failedUrls = $state<string[]>([]);
@@ -331,28 +332,52 @@
     }
   }
 
+  function scheduleCancelledCleanup(
+    id: string,
+    entry: { url: string; task?: DownloadTask },
+    delayMs = 5000,
+  ) {
+    window.setTimeout(() => {
+      if (cancelled.get(id) === entry) cancelled.delete(id);
+    }, delayMs);
+  }
+
   async function cancelDownload(id: string, url: string) {
-    cancelled.set(id, url);
+    if (cancelling.has(id)) return;
+    cancelling.add(id);
+    const task = tasks.find((t) => t.id === id);
+    const entry = { url: task?.url ?? url, task };
+    cancelled.set(id, entry);
+    removeTask(id);
     try {
       await transport.cancel(id, url);
     } catch (err) {
       await transport.notify("Failed to cancel: " + err);
     } finally {
-      removeTask(id);
+      cancelling.delete(id);
+      scheduleCancelledCleanup(id, entry, 30000);
     }
   }
 
   async function stopAllDownloads() {
-    tasks.forEach((t) => {
-      if (t.isDownloading) cancelled.set(t.id, t.url);
-    });
+    const targets = tasks.filter((t) => t.isDownloading || t.isPaused);
+    const entries: Array<[string, { url: string; task?: DownloadTask }]> = [];
+    for (const t of targets) {
+      const entry = { url: t.url, task: t };
+      cancelled.set(t.id, entry);
+      cancelling.add(t.id);
+      entries.push([t.id, entry]);
+      removeTask(t.id);
+    }
     try {
       await transport.cancelAll();
-      tasks.forEach((t) => {
-        if (t.isDownloading) removeTask(t.id);
-      });
     } catch (err) {
       await transport.notify("Failed to stop all: " + err);
+    } finally {
+      for (const [id, entry] of entries) {
+        cancelling.delete(id);
+        scheduleCancelledCleanup(id, entry, 30000);
+      }
     }
   }
 
@@ -409,17 +434,16 @@
         break;
 
       case "download-error": {
-        const task = tasks.find((t) => t.id === event.id);
+        const cancelledInfo = cancelled.get(event.id);
+        const task = tasks.find((t) => t.id === event.id) ?? cancelledInfo?.task;
         if (event.value.toLowerCase().includes("cancelled")) {
-          const url =
-            task?.url ?? cancelled.get(event.id) ?? event.id;
-          cancelled.set(event.id, url);
-          history = history.filter(
-            (item) => !(item.id === event.id && item.status === "success"),
-          );
+          const url = task?.url ?? cancelledInfo?.url ?? event.id;
+          const entry = { url, task };
+          cancelled.set(event.id, entry);
+          history = history.filter((item) => item.id !== event.id);
           addToHistory(url, "error", "Download cancelled", task, event.id);
           removeTask(event.id);
-          window.setTimeout(() => cancelled.delete(event.id), 5000);
+          scheduleCancelledCleanup(event.id, entry);
           return;
         }
         if (task?.isPaused) return;
@@ -428,15 +452,16 @@
           isDownloading: false,
           status: "Error",
         });
-        addToHistory(task?.url ?? event.id, "error", event.value, task);
+        addToHistory(task?.url ?? event.id, "error", event.value, task, event.id);
         window.setTimeout(() => removeTask(event.id), 2000);
         break;
       }
 
       case "download-finished": {
-        if (cancelled.has(event.id)) {
+        const cancelledInfo = cancelled.get(event.id);
+        if (cancelledInfo) {
           removeTask(event.id);
-          window.setTimeout(() => cancelled.delete(event.id), 5000);
+          scheduleCancelledCleanup(event.id, cancelledInfo);
           return;
         }
         const task = tasks.find((t) => t.id === event.id);
@@ -463,6 +488,12 @@
       case "download-state":
         if (event.value === "paused") {
           updateTask(event.id, { isDownloading: false, isPaused: true });
+        } else if (event.value === "finished") {
+          const task = tasks.find((t) => t.id === event.id);
+          history = history.filter(
+            (item) => item.id !== event.id && (!task || item.url !== task.url),
+          );
+          removeTask(event.id);
         }
         break;
     }
