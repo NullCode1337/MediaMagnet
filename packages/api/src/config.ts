@@ -71,10 +71,7 @@ export const DESKTOP_ONLY_KEYS = [
 
 export type DesktopOnlyKey = (typeof DESKTOP_ONLY_KEYS)[number];
 
-/**
- * Settings the server answers with. Desktop-only keys are missing, so they are
- * typed optional: absent means "this transport does not control it".
- */
+/** Server config shape where desktop-only keys are optional. */
 export type ServerConfig = Omit<Config, DesktopOnlyKey> & {
   [K in DesktopOnlyKey]?: Config[K];
 };

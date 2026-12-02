@@ -1,13 +1,5 @@
-//! Deletes server job outputs so the download root does not accumulate them.
-//!
-//! A file is removed as soon as the client that asked for it has fetched the
-//! whole body, or after [`Retention::ttl`] if nobody does. Ownership is keyed by
-//! the path relative to the download root, so a newer job that wrote the same
-//! path is never deleted by an older job's cleanup.
-//!
-//! The ownership map is persisted beside the server's settings. A restart drops
-//! every job record, so a file left by the previous process can never be fetched
-//! again; `Retention::open` removes those files before serving starts.
+//! Deletes server job outputs after delivery or [`Retention::ttl`].
+//! Ownership is keyed by relative path and persisted so restarts sweep stale files.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -125,9 +117,7 @@ impl Retention {
         });
     }
 
-    /// Removes a file that was streamed to a client in full. `identity` is the
-    /// file opened for that response, so a path that was replaced in the
-    /// meantime is left alone.
+    /// Removes a streamed file if its identity matches the served instance.
     pub async fn delete_delivered(&self, id: &str, relative: &str, identity: FileIdentity) {
         self.delete(id, relative, Some(identity)).await;
     }
@@ -147,20 +137,16 @@ impl Retention {
             return;
         };
         if !meta.is_file() || !identity.is_none_or(|want| want.matches(&meta)) {
-            // The path no longer holds this job's file (or never did).
             self.release(id, relative);
             return;
         }
 
-        // After a delivery the response body may still hold the file open (on
-        // Windows that blocks unlinking), so give it a moment to close. The TTL
-        // sweep is the fallback if it does not.
+        // Retry briefly after delivery so Windows can release the open file handle.
         let attempts = if identity.is_some() { 10 } else { 1 };
         if remove_file(&path, attempts).await {
             self.release(id, relative);
-            prune_empty_parents(&self.root, &path).await;
+            prune_empty_parents_sync(&self.root, &path);
         }
-        // Otherwise leave ownership in place so the TTL sweep retries.
     }
 
     fn owned_by(&self, id: &str, relative: &str) -> bool {
@@ -210,28 +196,12 @@ async fn remove_file(path: &Path, attempts: u32) -> bool {
     false
 }
 
-async fn prune_empty_parents(root: &Path, path: &Path) {
-    let mut dir = path.parent();
-    while let Some(current) = dir {
-        if current == root || !current.starts_with(root) {
-            break;
-        }
-        if tokio::fs::remove_dir(current).await.is_err() {
-            break;
-        }
-        dir = current.parent();
-    }
-}
-
 fn prune_empty_parents_sync(root: &Path, path: &Path) {
     let mut dir = path.parent();
-    while let Some(current) = dir {
-        if current == root || !current.starts_with(root) {
+    while let Some(cur) = dir {
+        if cur == root || !cur.starts_with(root) || std::fs::remove_dir(cur).is_err() {
             break;
         }
-        if std::fs::remove_dir(current).is_err() {
-            break;
-        }
-        dir = current.parent();
+        dir = cur.parent();
     }
 }

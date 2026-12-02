@@ -602,12 +602,7 @@ async fn list_tools(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
-/// Installs the pinned Python tools into the writable overlay. Fails when the
-/// host has no bundled or system interpreter (for example the Docker image,
-/// where the tools are preinstalled).
-///
-/// `Accept: application/x-ndjson` streams output as it arrives, ending with a
-/// `done` record; any other request keeps the original JSON response.
+/// Reinstalls Python tools into the overlay (`Accept: application/x-ndjson` streams progress).
 async fn update_tools(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let streaming = headers
         .get(header::ACCEPT)

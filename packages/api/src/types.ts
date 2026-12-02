@@ -78,11 +78,7 @@ export interface ToolInfo {
   error?: string;
 }
 
-/**
- * Everything the UI needs from its host. The desktop app implements this over
- * Tauri IPC, the browser build over `/api/v1`. Nothing under
- * `packages/ui/src` may import `@tauri-apps/*` or issue HTTP requests itself.
- */
+/** Host bridge implemented via Tauri IPC (desktop) or `/api/v1` (browser). */
 export interface Transport extends Environment {
   /** `desktop` enables the titlebar, window controls and native-shell behaviour. */
   readonly kind: "desktop" | "http";

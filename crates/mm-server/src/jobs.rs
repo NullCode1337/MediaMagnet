@@ -1,8 +1,4 @@
-//! In-memory job records for the API.
-//!
-//! Core removes a job from its process table when it pauses or finishes, so the
-//! server keeps the request and the last state here. This is also what makes
-//! `GET /downloads` and resume possible. Like core, nothing survives a restart.
+//! In-memory job table for `/downloads` and resume (resets on restart).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -38,9 +34,7 @@ pub struct Jobs {
 }
 
 impl Jobs {
-    /// Returns false when the id belongs to a running or paused job. Finished
-    /// and cancelled ids may be reused, matching the old "ids come from the
-    /// client" behaviour.
+    /// Returns false if `id` is already running or paused; finished/cancelled ids can be reused.
     pub fn insert(&self, request: DownloadRequest) -> bool {
         let Ok(mut records) = self.records.lock() else {
             return false;

@@ -226,9 +226,7 @@ impl ToolRuntime {
         Self::version_of(cmd, dev_name).await
     }
 
-    /// Ask an interpreter for the module's version (`<python> -m <module> --version`).
-    /// `overlay` is set when the module lives in the writable overlay, so the
-    /// probe imports the same copy a download would.
+    /// Probes `<python> -m <module> --version`, using `overlay` when present.
     async fn probe_python(
         &self,
         python: &Path,
@@ -398,10 +396,7 @@ impl ToolRuntime {
             return Ok(resolved);
         }
 
-        // Every candidate — PATH binaries and the interpreters' modules — is
-        // probed; the newest version wins, with dev/git builds preferred over a
-        // release reporting the same version. Ties keep the earlier candidate,
-        // so PATH is preferred over an interpreter of the same version.
+        // Probe PATH binaries and Python modules; newest version wins (dev > release, PATH on tie).
         let mut newest: Option<Candidate> = None;
         for name in tool.candidate_names() {
             let dev_name = name != tool.name();

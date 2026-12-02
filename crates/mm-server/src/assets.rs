@@ -1,7 +1,4 @@
-//! Static files for the SPA, embedded at build time or read from disk.
-//!
-//! `MM_STATIC_DIR` always wins, which keeps `vite dev` and split deployments
-//! working. Otherwise the copy compiled into the binary is used.
+//! Static SPA files from `MM_STATIC_DIR`, disk, or embedded build bytes.
 
 use std::path::PathBuf;
 

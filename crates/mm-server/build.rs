@@ -1,8 +1,4 @@
-//! Embeds the built web UI so the server binary is self-contained.
-//!
-//! `bun run build:server` builds the SPA before cargo runs. When the dist
-//! directory is missing, the generated table is empty and the server falls
-//! back to `MM_STATIC_DIR` at runtime.
+//! Embeds the built SPA assets, falling back to `MM_STATIC_DIR` when `dist` is absent.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -12,9 +8,7 @@ fn main() {
     let dist = manifest.join("../../apps/web/dist");
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
 
-    // Watch the web app rather than dist alone: Cargo does not notice a watched
-    // path that did not exist, but it does rerun when a child of an existing
-    // directory appears.
+    // Watch `apps/web` rather than `dist` alone so Cargo reruns when `dist` first appears.
     println!(
         "cargo:rerun-if-changed={}",
         manifest.join("../../apps/web").display()

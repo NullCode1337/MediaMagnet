@@ -247,94 +247,81 @@ export function createHttpTransport(
     return /\.(avif|bmp|gif|heic|heif|ico|jpe?g|png|svg|tiff?|webp)$/i.test(path);
   }
 
-  /* Saves a finished job's file through the browser */
-  async function saveJobFile(id: string, path: string) {
+  function triggerSave(href: string, name: string) {
+    const a = document.createElement("a");
+    a.href = href;
+    a.download = name;
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  function jobUrl(id: string, tail: string, params?: Record<string, string>): URL {
     const url = new URL(
-      `${API}/downloads/${encodeURIComponent(id)}/file`,
+      `${API}/downloads/${encodeURIComponent(id)}/${tail}`,
       window.location.origin,
     );
-    url.searchParams.set("path", path);
+    if (params) {
+      for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+    }
     if (token) url.searchParams.set("token", token);
+    return url;
+  }
+
+  /* Saves a finished job's file through the browser */
+  async function saveJobFile(id: string, path: string) {
+    const url = jobUrl(id, "file", { path });
+    const name = fileNameOf(path);
 
     if (isImage(path)) {
       try {
-        const response = await fetch(url);
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const data = await response.blob();
-        const objectUrl = URL.createObjectURL(
-          new Blob([data], { type: "application/octet-stream" }),
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blobUrl = URL.createObjectURL(
+          new Blob([await res.blob()], { type: "application/octet-stream" }),
         );
-        const link = document.createElement("a");
-        link.href = objectUrl;
-        link.download = fileNameOf(path);
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+        triggerSave(blobUrl, name);
+        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
         return;
       } catch {
-        // Fall through to the server URL if the blob path is unavailable.
+        // Fall back to direct URL if blob fetch fails.
       }
     }
 
-    const link = document.createElement("a");
-    link.href = url.toString();
-    link.download = fileNameOf(path);
-    link.rel = "noopener";
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
+    triggerSave(url.toString(), name);
   }
 
   /* Downloads every file from a multi-file job as one archive. */
   function archiveName(id: string, paths: string[]): string {
-    const dirs = paths.map((path) => path.split(/[\\/]/).slice(0, -1));
+    const dirs = paths.map((p) => p.split(/[\\/]/).slice(0, -1));
     let common = dirs[0] ?? [];
     for (const dir of dirs.slice(1)) {
-      let index = 0;
-      while (
-        index < common.length &&
-        index < dir.length &&
-        common[index] === dir[index]
-      ) {
-        index += 1;
-      }
-      common = common.slice(0, index);
+      let i = 0;
+      while (i < common.length && i < dir.length && common[i] === dir[i]) i += 1;
+      common = common.slice(0, i);
     }
     const base = common.at(-1) ?? dirs[0]?.at(0) ?? id;
     return `${base.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").slice(0, 120) || id}.zip`;
   }
 
   function saveJobArchive(id: string, name: string) {
-    const url = new URL(
-      `${API}/downloads/${encodeURIComponent(id)}/archive`,
-      window.location.origin,
-    );
-    if (token) url.searchParams.set("token", token);
-
-    const link = document.createElement("a");
-    link.href = url.toString();
-    link.download = name;
-    link.rel = "noopener";
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
+    triggerSave(jobUrl(id, "archive").toString(), name);
   }
 
   /* Runs once per job in the tab that started it, never in other tabs. */
   function autoSaveFinishedJob(id: string, files: unknown) {
-    if (!requestedJobs.delete(id)) return;
-    if (!Array.isArray(files)) return;
+    if (!requestedJobs.delete(id) || !Array.isArray(files)) return;
 
     const paths = files.filter(
-      (file): file is string => typeof file === "string" && file.length > 0,
+      (f): f is string => typeof f === "string" && f.length > 0,
     );
     if (paths.length > 1 || paths.some(isImage)) {
       saveJobArchive(id, archiveName(id, paths));
       return;
     }
-    paths.forEach((path, index) => {
-      window.setTimeout(() => saveJobFile(id, path), index * 400);
+    paths.forEach((p, i) => {
+      window.setTimeout(() => saveJobFile(id, p), i * 400);
     });
   }
 
@@ -344,12 +331,10 @@ export function createHttpTransport(
   }
 
   function writeFile(path: string, contents: string) {
-    const blob = new Blob([contents], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = fileNameOf(path);
-    link.click();
+    const url = URL.createObjectURL(
+      new Blob([contents], { type: "text/plain;charset=utf-8" }),
+    );
+    triggerSave(url, fileNameOf(path));
     setTimeout(() => URL.revokeObjectURL(url), 0);
   }
 

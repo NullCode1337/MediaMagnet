@@ -125,39 +125,38 @@ struct JobSpec {
 struct ActiveDownload {
     child: tokio::process::Child,
     backend: Backend,
-    base_dir: PathBuf,
+    base: PathBuf,
     url: String,
     spec: JobSpec,
-    outputs: Arc<Mutex<Vec<String>>>,
+    files: Arc<Mutex<Vec<String>>>,
 }
 
-/// How a run ended. `Detached` means pause/cancel removed the job while the
-/// process ran, so no completion event belongs to it.
-enum DownloadOutcome {
+/// Detached means pause/cancel removed the job while it ran.
+enum Outcome {
     Finished(Vec<String>),
     Detached,
 }
 
 struct RetainedJob {
     backend: Backend,
-    base_dir: PathBuf,
+    base: PathBuf,
     url: String,
     spec: JobSpec,
-    outputs: Arc<Mutex<Vec<String>>>,
+    files: Arc<Mutex<Vec<String>>>,
 }
 
-struct CancelGuard {
-    engine: Arc<Engine>,
+struct LiveGuard {
+    eng: Arc<Engine>,
     id: String,
 }
 
-impl Drop for CancelGuard {
+impl Drop for LiveGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.engine.cancelling.lock() {
-            guard.remove(&self.id);
+        if let Ok(mut g) = self.eng.live.lock() {
+            g.remove(&self.id);
         }
-        if let Ok(mut guard) = self.engine.cancelled.lock() {
-            guard.remove(&self.id);
+        if let Ok(mut g) = self.eng.cancelled.lock() {
+            g.remove(&self.id);
         }
     }
 }
@@ -170,7 +169,7 @@ pub struct Engine {
     sink: SharedEventSink,
     downloads: Mutex<HashMap<String, ActiveDownload>>,
     retained: Mutex<HashMap<String, RetainedJob>>,
-    cancelling: Mutex<HashSet<String>>,
+    live: Mutex<HashSet<String>>,
     cancelled: Mutex<HashSet<String>>,
     failed_lock: Mutex<()>,
     pending_lock: Mutex<()>,
@@ -193,7 +192,7 @@ impl Engine {
             sink,
             downloads: Mutex::new(HashMap::new()),
             retained: Mutex::new(HashMap::new()),
-            cancelling: Mutex::new(HashSet::new()),
+            live: Mutex::new(HashSet::new()),
             cancelled: Mutex::new(HashSet::new()),
             failed_lock: Mutex::new(()),
             pending_lock: Mutex::new(()),
@@ -629,30 +628,26 @@ impl Engine {
     }
 
     fn is_cancelled(&self, id: &str) -> bool {
-        self.cancelled
-            .lock()
-            .map(|guard| guard.contains(id))
-            .unwrap_or(false)
+        self.cancelled.lock().map(|g| g.contains(id)).unwrap_or(false)
     }
 
-    /// Runs a complete download job, emitting events as it goes. Never fails: failures
-    /// are reported on the event stream, matching the desktop commands' contract.
-    pub async fn run_job(self: &Arc<Self>, request: DownloadRequest) {
-        let id = request.id.clone();
-        if let Ok(mut guard) = self.retained.lock() {
-            guard.remove(&id);
+    /// Runs a complete download job, reporting outcomes via the event stream.
+    pub async fn run_job(self: &Arc<Self>, req: DownloadRequest) {
+        let id = req.id.clone();
+        if let Ok(mut g) = self.retained.lock() {
+            g.remove(&id);
         }
-        if let Ok(mut guard) = self.cancelled.lock() {
-            guard.remove(&id);
+        if let Ok(mut g) = self.cancelled.lock() {
+            g.remove(&id);
         }
-        if let Ok(mut guard) = self.cancelling.lock() {
-            guard.insert(id.clone());
+        if let Ok(mut g) = self.live.lock() {
+            g.insert(id.clone());
         }
-        let _flight = CancelGuard {
-            engine: self.clone(),
+        let _flight = LiveGuard {
+            eng: self.clone(),
             id: id.clone(),
         };
-        let lc = request.url.to_lowercase();
+        let lc = req.url.to_lowercase();
 
         if lc.contains("didg") && lc.contains("ls.i") && !lc.contains("original") {
             self.status(&id, "Skipped: Not original version");
@@ -672,7 +667,7 @@ impl Engine {
         }
 
         let _permit = match self.semaphore.acquire().await {
-            Ok(permit) => permit,
+            Ok(p) => p,
             Err(_) => {
                 self.emit(CoreEvent::DownloadError {
                     id,
@@ -686,10 +681,10 @@ impl Engine {
         }
         self.status(&id, "Starting...");
 
-        let base = request.settings.clone().unwrap_or_else(|| self.settings());
-        let settings = match request.overrides.as_ref() {
-            Some(overrides) => match Settings::with_overrides(&base, overrides) {
-                Ok(settings) => settings,
+        let base = req.settings.clone().unwrap_or_else(|| self.settings());
+        let settings = match req.overrides.as_ref() {
+            Some(ov) => match Settings::with_overrides(&base, ov) {
+                Ok(s) => s,
                 Err(e) => {
                     self.emit(CoreEvent::DownloadError {
                         id,
@@ -700,14 +695,14 @@ impl Engine {
             },
             None => base,
         };
-        let cookies = match request.cookies.as_deref() {
-            Some(list) => match self.write_job_cookies(list, &request.url) {
+        let cookies = match req.cookies.as_deref() {
+            Some(list) => match self.write_job_cookies(list, &req.url) {
                 Ok(file) => CookieSource {
                     explicit: true,
                     file,
                 },
                 Err(e) => {
-                    self.record_failed_url(&request.url);
+                    self.record_failed_url(&req.url);
                     self.emit(CoreEvent::DownloadError {
                         id,
                         value: format!("Cookie error: {e}"),
@@ -725,34 +720,26 @@ impl Engine {
             truncate_paths: false,
         };
 
-        let (backend, probe_failure) = match request.backend {
-            Some(backend) => (backend, None),
-            None => self.identify(&request.url, &spec).await,
+        let (backend, probe_err) = match req.backend {
+            Some(b) => (b, None),
+            None => self.identify(&req.url, &spec).await,
         };
         if self.is_cancelled(&id) {
             return;
         }
 
-        // yt-dlp rejected the link; if gallery-dl cannot handle it either, the
-        // yt-dlp reason is the one worth showing.
-        let with_probe_reason = |e: String| match &probe_failure {
-            Some(reason) => format!("{} (yt-dlp: {})", e, reason),
-            None => e,
-        };
-
         self.emit(CoreEvent::DownloadStarted { id: id.clone() });
 
-        let prepared = match self.apply_download_args(&request.url, backend, &spec).await {
-            Ok(prepared) => prepared,
+        let (cmd, cookies_used) = match self.apply_download_args(&req.url, backend, &spec).await {
+            Ok(res) => res,
             Err(e) => {
-                if self.is_cancelled(&id) {
-                    return;
+                if !self.is_cancelled(&id) {
+                    self.record_failed_url(&req.url);
+                    self.emit(CoreEvent::DownloadError {
+                        id,
+                        value: e.to_string(),
+                    });
                 }
-                self.record_failed_url(&request.url);
-                self.emit(CoreEvent::DownloadError {
-                    id,
-                    value: e.to_string(),
-                });
                 return;
             }
         };
@@ -760,167 +747,115 @@ impl Engine {
             return;
         }
 
-        let mut succeeded = true;
-        let mut detached = false;
-        let mut finished_files = Vec::new();
+        let res = self
+            .download_url(cmd, &req.url, backend, &req.base_dir, &id, spec.clone())
+            .await;
 
-        match self
-            .download_url(
-                prepared.0,
-                &request.url,
-                backend,
-                &request.base_dir,
-                &id,
-                spec.clone(),
-            )
-            .await
-        {
-            Ok(DownloadOutcome::Finished(files)) => finished_files = files,
-            Ok(DownloadOutcome::Detached) => detached = true,
-            Err(e) if self.is_cancelled(&id) => {
-                let _ = e;
-                detached = true;
-            }
+        let probe = probe_err.as_deref();
+        let outcome = match res {
+            Ok(out) => Ok(out),
+            Err(_) if self.is_cancelled(&id) => Ok(Outcome::Detached),
             Err(e) => {
-                let err = e.to_string();
-                let gdl = backend == Backend::GalleryDl && long_dir(&err);
-                if backend != Backend::SpotDl
-                    && too_long(&err)
-                    && (backend == Backend::YtDlp || gdl)
+                let msg = e.to_string();
+                let gdl = backend == Backend::GalleryDl && long_dir(&msg);
+                if backend != Backend::SpotDl && too_long(&msg) && (backend == Backend::YtDlp || gdl)
                 {
-                    println!(
-                        "[MediaMagnet] Download failed ({}), retrying with shorter filenames...",
-                        id
-                    );
+                    println!("[MediaMagnet] Download failed ({id}), retrying with shorter filenames...");
                     self.status(&id, "FAILED: Retrying with shorter filenames...");
-
-                    let retry_spec = JobSpec {
+                    let next = JobSpec {
                         trim_filenames: (backend == Backend::YtDlp).then_some(TRIM_LEN),
                         truncate_paths: backend == Backend::GalleryDl,
-                        ..spec.clone()
+                        ..spec
                     };
-                    match self
-                        .apply_download_args(&request.url, backend, &retry_spec)
+                    self.retry_download(&req, backend, next, "with shorter filenames", probe)
                         .await
-                    {
-                        Ok((trimmed_cmd, _)) => {
-                            match self
-                                .download_url(
-                                    trimmed_cmd,
-                                    &request.url,
-                                    backend,
-                                    &request.base_dir,
-                                    &id,
-                                    retry_spec,
-                                )
-                                .await
-                            {
-                                Ok(DownloadOutcome::Finished(files)) => finished_files = files,
-                                Ok(DownloadOutcome::Detached) => detached = true,
-                                Err(_) if self.is_cancelled(&id) => detached = true,
-                                Err(e) => {
-                                    println!(
-                                        "[MediaMagnet] Download failed with shorter filenames ({}): {}",
-                                        id, e
-                                    );
-                                    self.emit(CoreEvent::DownloadError {
-                                        id: id.clone(),
-                                        value: format!(
-                                            "Download failed: {}",
-                                            with_probe_reason(e.to_string())
-                                        ),
-                                    });
-                                    succeeded = false;
-                                }
-                            }
-                        }
-                        Err(_) if self.is_cancelled(&id) => detached = true,
-                        Err(e) => {
-                            self.emit(CoreEvent::DownloadError {
-                                id: id.clone(),
-                                value: e.to_string(),
-                            });
-                            succeeded = false;
-                        }
-                    }
-                } else if prepared.1 && ytdlp_cookie_retry(&err) {
-                    println!(
-                        "[MediaMagnet] Download failed ({}), retrying without cookies...",
-                        id
-                    );
+                } else if cookies_used && ytdlp_cookie_retry(&msg) {
+                    println!("[MediaMagnet] Download failed ({id}), retrying without cookies...");
                     self.status(&id, "FAILED: Retrying without cookies...");
-
-                    let retry_spec = JobSpec {
+                    let next = JobSpec {
                         with_cookies: false,
-                        ..spec.clone()
+                        ..spec
                     };
-
-                    match self
-                        .apply_download_args(&request.url, backend, &retry_spec)
+                    self.retry_download(&req, backend, next, "without cookies", probe)
                         .await
-                    {
-                        Ok((retry_cmd, _)) => {
-                            match self
-                                .download_url(
-                                    retry_cmd,
-                                    &request.url,
-                                    backend,
-                                    &request.base_dir,
-                                    &id,
-                                    retry_spec,
-                                )
-                                .await
-                            {
-                                Ok(DownloadOutcome::Finished(files)) => finished_files = files,
-                                Ok(DownloadOutcome::Detached) => detached = true,
-                                Err(_) if self.is_cancelled(&id) => detached = true,
-                                Err(e) => {
-                                    println!(
-                                        "[MediaMagnet] Download failed without cookies ({}): {}",
-                                        id, e
-                                    );
-                                    self.emit(CoreEvent::DownloadError {
-                                        id: id.clone(),
-                                        value: format!(
-                                            "Download failed: {}",
-                                            with_probe_reason(e.to_string())
-                                        ),
-                                    });
-                                    succeeded = false;
-                                }
-                            }
-                        }
-                        Err(_) if self.is_cancelled(&id) => detached = true,
-                        Err(e) => {
-                            self.emit(CoreEvent::DownloadError {
-                                id: id.clone(),
-                                value: e.to_string(),
-                            });
-                            succeeded = false;
-                        }
-                    }
                 } else {
-                    println!("[MediaMagnet] Download failed ({}): {}", id, e);
-                    self.emit(CoreEvent::DownloadError {
-                        id: id.clone(),
-                        value: format!("Download failed: {}", with_probe_reason(e.to_string())),
-                    });
-                    succeeded = false;
+                    println!("[MediaMagnet] Download failed ({id}): {e}");
+                    Err(format!("Download failed: {}", with_probe(msg, probe)))
                 }
             }
-        }
+        };
 
         if self.is_cancelled(&id) {
             return;
         }
 
-        if succeeded && !detached {
-            self.emit(CoreEvent::DownloadFinished {
-                id,
-                files: finished_files,
-            });
-        } else if !succeeded && !detached {
-            self.record_failed_url(&request.url);
+        match outcome {
+            Ok(Outcome::Finished(files)) => {
+                self.emit(CoreEvent::DownloadFinished { id, files });
+            }
+            Ok(Outcome::Detached) => {}
+            Err(msg) => {
+                self.emit(CoreEvent::DownloadError { id, value: msg });
+                self.record_failed_url(&req.url);
+            }
+        }
+    }
+
+    async fn retry_download(
+        self: &Arc<Self>,
+        req: &DownloadRequest,
+        backend: Backend,
+        spec: JobSpec,
+        label: &str,
+        probe: Option<&str>,
+    ) -> std::result::Result<Outcome, String> {
+        let (cmd, _) = match self.apply_download_args(&req.url, backend, &spec).await {
+            Ok(res) => res,
+            Err(_) if self.is_cancelled(&req.id) => return Ok(Outcome::Detached),
+            Err(e) => return Err(e.to_string()),
+        };
+
+        match self
+            .download_url(cmd, &req.url, backend, &req.base_dir, &req.id, spec)
+            .await
+        {
+            Ok(out) => Ok(out),
+            Err(_) if self.is_cancelled(&req.id) => Ok(Outcome::Detached),
+            Err(e) => {
+                println!("[MediaMagnet] Download failed {label} ({}): {e}", req.id);
+                Err(format!("Download failed: {}", with_probe(e.to_string(), probe)))
+            }
+        }
+    }
+
+    async fn count_gdl_urls(&self, link: &str, base: &Path, spec: &JobSpec) -> usize {
+        println!("\n[MediaMagnet][gallery-dl] Counting total urls...");
+        let Ok(mut cmd) = self.base_command(Tool::GalleryDl).await else {
+            return 0;
+        };
+        if spec.with_cookies {
+            self.apply_cookie(&mut cmd, link, Backend::GalleryDl, &spec.cookies);
+        }
+        if let Err(e) = self.apply_args(
+            &mut cmd,
+            link,
+            &spec.settings.gdl_global_args,
+            &spec.settings.gdl_site_args,
+            ArgTool::GalleryDl,
+        ) {
+            println!("[MediaMagnet][gallery-dl] Count arguments failed: {e}");
+        }
+        if !spec.settings.user_agent.is_empty() {
+            cmd.args(["-a", &spec.settings.user_agent]);
+        }
+        cmd.current_dir(base).arg("-g").arg(link);
+
+        match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await {
+            Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('|'))
+                .count(),
+            _ => 0,
         }
     }
 
@@ -929,349 +864,96 @@ impl Engine {
         mut cmd: Command,
         link: &str,
         backend: Backend,
-        base_dir: &Path,
+        base: &Path,
         id: &str,
         spec: JobSpec,
-    ) -> Result<DownloadOutcome> {
+    ) -> Result<Outcome> {
         let id = id.to_string();
-        std::fs::create_dir_all(base_dir)?;
-        cmd.current_dir(base_dir);
+        std::fs::create_dir_all(base)?;
+        cmd.current_dir(base);
         let started_at = SystemTime::now();
-        let output_files = Arc::new(Mutex::new(Vec::<String>::new()));
+        let files = Arc::new(Mutex::new(Vec::<String>::new()));
 
-        let total_urls = if backend == Backend::GalleryDl {
-            println!("\n[MediaMagnet][gallery-dl] Counting total urls...");
-            let mut count_cmd = self.base_command(Tool::GalleryDl).await?;
-            if spec.with_cookies {
-                self.apply_cookie(&mut count_cmd, link, backend, &spec.cookies);
-            }
-            if let Err(e) = self.apply_args(
-                &mut count_cmd,
-                link,
-                &spec.settings.gdl_global_args,
-                &spec.settings.gdl_site_args,
-                ArgTool::GalleryDl,
-            ) {
-                println!("[MediaMagnet][gallery-dl] Count arguments failed: {}", e);
-            }
-            if !spec.settings.user_agent.is_empty() {
-                count_cmd.args(["-a", &spec.settings.user_agent]);
-            }
-            count_cmd.current_dir(base_dir);
-            count_cmd.arg("-g").arg(link);
-
-            // Nothing to cancel yet; cap the listing and fall back to an unknown total.
-            match tokio::time::timeout(std::time::Duration::from_secs(30), count_cmd.output()).await
-            {
-                Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('|'))
-                    .count(),
-                _ => 0,
-            }
+        let total = if backend == Backend::GalleryDl {
+            self.count_gdl_urls(link, base, &spec).await
         } else {
             0
         };
-
         if self.is_cancelled(&id) {
-            return Ok(DownloadOutcome::Detached);
+            return Ok(Outcome::Detached);
         }
 
         let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-
         let stdout = child.stdout.take().ok_or("missing stdout")?;
         let stderr = child.stderr.take().ok_or("missing stderr")?;
 
-        let mut cancelled_child: Option<tokio::process::Child> = None;
+        let mut stale: Option<tokio::process::Child> = None;
         {
-            let mut guard = self.downloads.lock().map_err(|_| Error::Lock)?;
+            let mut g = self.downloads.lock().map_err(|_| Error::Lock)?;
             if self.is_cancelled(&id) {
-                cancelled_child = Some(child);
+                stale = Some(child);
             } else {
-                guard.insert(
+                g.insert(
                     id.clone(),
                     ActiveDownload {
                         child,
                         backend,
-                        base_dir: base_dir.to_path_buf(),
+                        base: base.to_path_buf(),
                         url: link.to_string(),
                         spec,
-                        outputs: output_files.clone(),
+                        files: files.clone(),
                     },
                 );
             }
         }
-        if let Some(mut child) = cancelled_child {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Ok(DownloadOutcome::Detached);
+        if let Some(mut c) = stale {
+            let _ = c.kill().await;
+            let _ = c.wait().await;
+            return Ok(Outcome::Detached);
         }
-
-        let mut out_reader = BufReader::new(stdout).lines();
-        let mut err_reader = BufReader::new(stderr).lines();
 
         if backend == Backend::GalleryDl {
-            println!(
-                "[MediaMagnet][Download] Found {} total items to download",
-                total_urls
-            );
+            println!("[MediaMagnet][Download] Found {total} total items to download");
         }
 
-        let already_downloaded = Arc::new(AtomicBool::new(false));
-        let ad_out = already_downloaded.clone();
-        let sink_out = self.sink.clone();
-        let id_out = id.clone();
-        let base_out = base_dir.to_path_buf();
-        let files_out = output_files.clone();
-        let filename_error = Arc::new(Mutex::new(None::<String>));
-        let filename_out = filename_error.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let name_err = Arc::new(Mutex::new(None::<String>));
+        let out_h = self.spawn_out(
+            BufReader::new(stdout).lines(),
+            backend,
+            id.clone(),
+            base.to_path_buf(),
+            total,
+            done.clone(),
+            files.clone(),
+            name_err.clone(),
+        );
+        let err_h = self.spawn_err(
+            BufReader::new(stderr).lines(),
+            backend,
+            id.clone(),
+            name_err.clone(),
+        );
 
-        let out_handle = tokio::spawn(async move {
-            match backend {
-                Backend::SpotDl => {
-                    let mut total_songs: i32 = 1;
-
-                    while let Ok(Some(line)) = out_reader.next_line().await {
-                        println!("[spotdl] {}", line);
-
-                        if let Some(rest) = line.strip_prefix("Found ") {
-                            if let Some(count_str) = rest.split_whitespace().next() {
-                                if let Ok(n) = count_str.parse::<i32>() {
-                                    total_songs = n;
-                                }
-                            }
-                            continue;
-                        }
-
-                        if line.trim().ends_with("complete") {
-                            if let Some((num, rest)) = line.trim().split_once('/') {
-                                if let (Ok(done), Ok(total)) = (
-                                    num.trim().parse::<i32>(),
-                                    rest.split_whitespace().next().unwrap_or("0").parse::<i32>(),
-                                ) {
-                                    if total > 0 {
-                                        total_songs = total;
-                                    }
-                                    let denom = if total_songs > 0 { total_songs } else { 1 };
-                                    let pct = ((done as f64 / denom as f64) * 100.0).min(100.0);
-
-                                    sink_out.emit(CoreEvent::DownloadProgress {
-                                        id: id_out.clone(),
-                                        value: pct,
-                                    });
-                                    sink_out.emit(CoreEvent::DownloadStatus {
-                                        id: id_out.clone(),
-                                        value: format!("{}/{} complete", done as u64, total as u64),
-                                    });
-                                    continue;
-                                }
-                            }
-                        }
-
-                        if !line.contains("other audio") || !line.contains("http") {
-                            sink_out.emit(CoreEvent::DownloadStatus {
-                                id: id_out.clone(),
-                                value: line,
-                            });
-                        }
-                    }
-
-                    sink_out.emit(CoreEvent::DownloadProgress {
-                        id: id_out,
-                        value: 100.0,
-                    });
-                }
-
-                Backend::YtDlp => {
-                    while let Ok(Some(line)) = out_reader.next_line().await {
-                        // `--print after_move:filepath` prints the final path as a
-                        // plain line; keep it out of the status stream.
-                        if !line.trim_start().starts_with('{')
-                            && record_output_file(&files_out, &base_out, &line)
-                        {
-                            println!("{:#}", line);
-                            continue;
-                        }
-                        if !line.contains('{') {
-                            println!("{:#}", line);
-                        }
-                        if line.contains("has already been downloaded") {
-                            ad_out.store(true, Ordering::Relaxed);
-                        }
-                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&line) {
-                            if let (Some("downloading"), Some(percent)) = (
-                                json.get("status").and_then(|s| s.as_str()),
-                                json.get("_percent").and_then(|p| p.as_f64()),
-                            ) {
-                                sink_out.emit(CoreEvent::DownloadProgress {
-                                    id: id_out.clone(),
-                                    value: percent,
-                                });
-
-                                let mut msg = String::new();
-                                if let Some(p) = json.get("_percent_str").and_then(|p| p.as_str()) {
-                                    write!(msg, "Downloading: {}", strip_ansi_codes(p)).ok();
-                                }
-                                if let Some(s) = json.get("_speed_str").and_then(|s| s.as_str()) {
-                                    write!(msg, " Speed: {}", strip_ansi_codes(s)).ok();
-                                }
-                                if let Some(e) = json.get("_eta_str").and_then(|e| e.as_str()) {
-                                    write!(msg, " ETA: {}", strip_ansi_codes(e)).ok();
-                                }
-
-                                sink_out.emit(CoreEvent::DownloadStatus {
-                                    id: id_out.clone(),
-                                    value: msg,
-                                });
-                            } else if json.get("status").and_then(|s| s.as_str())
-                                == Some("finished")
-                            {
-                                sink_out.emit(CoreEvent::DownloadProgress {
-                                    id: id_out.clone(),
-                                    value: 100.0,
-                                });
-                                sink_out.emit(CoreEvent::DownloadStatus {
-                                    id: id_out.clone(),
-                                    value: "Download finished".into(),
-                                });
-                            }
-                        } else {
-                            sink_out.emit(CoreEvent::DownloadStatus {
-                                id: id_out.clone(),
-                                value: line,
-                            });
-                        }
-                    }
-                }
-
-                Backend::GalleryDl => {
-                    let mut downloaded = 0usize;
-
-                    while let Ok(Some(line)) = out_reader.next_line().await {
-                        if too_long(&line) {
-                            if let Ok(mut slot) = filename_out.lock() {
-                                *slot = Some(line.clone());
-                            }
-                        }
-
-                        // gallery-dl prints each finished file path on stdout.
-                        record_output_file(&files_out, &base_out, &line);
-
-                        sink_out.emit(CoreEvent::DownloadStatus {
-                            id: id_out.clone(),
-                            value: line.clone(),
-                        });
-
-                        if !line.trim_start().starts_with('#') && !line.trim().is_empty() {
-                            downloaded += 1;
-                            let pct = if total_urls > 0 {
-                                (downloaded as f64 / total_urls as f64) * 100.0
-                            } else {
-                                0.0
-                            };
-                            sink_out.emit(CoreEvent::DownloadProgress {
-                                id: id_out.clone(),
-                                value: pct.min(100.0),
-                            });
-                        }
-                    }
-                }
-            }
-        });
-
-        let sink_err = self.sink.clone();
-        let id_err = id.clone();
-        let filename_err = filename_error.clone();
-        let engine_err = self.clone();
-        let kill_id = id.clone();
-        let err_handle = tokio::spawn(async move {
-            let mut error = String::new();
-            let mut challenge_failed = false;
-            let mut warnings: Vec<String> = Vec::new();
-
-            while let Ok(Some(line)) = err_reader.next_line().await {
-                println!("{:#}", line);
-                let line_l = line.to_lowercase();
-
-                if line_l.contains("n challenge solving failed") {
-                    challenge_failed = true;
-                }
-
-                let clean = strip_ansi_codes(&line);
-                let warning = clean.trim();
-                if warning.to_lowercase().starts_with("warning")
-                    && !warnings.iter().any(|w| w == warning)
-                {
-                    warnings.push(warning.to_string());
-                }
-
-                if too_long(&line) {
-                    if let Ok(mut slot) = filename_err.lock() {
-                        *slot = Some(line.clone());
-                    }
-                    // A long directory affects every remaining item; stop now.
-                    // A long individual filename should not abort the others.
-                    if long_dir(&line) {
-                        if let Ok(mut guard) = engine_err.downloads.lock() {
-                            if let Some(entry) = guard.get_mut(&kill_id) {
-                                let _ = entry.child.start_kill();
-                            }
-                        }
-                    }
-                }
-
-                if line_l.contains("[error") || line_l.contains("error:") {
-                    error = line.clone();
-                }
-
-                if backend != Backend::YtDlp
-                    || line_l.contains("downloaded")
-                    || line_l.contains("merged")
-                {
-                    sink_err.emit(CoreEvent::DownloadStatus {
-                        id: id_err.clone(),
-                        value: line,
-                    });
-                } else {
-                    let level = if line_l.starts_with("error") {
-                        NotificationLevel::Error
-                    } else if line_l.starts_with("warning") {
-                        NotificationLevel::Warning
-                    } else {
-                        NotificationLevel::Info
-                    };
-                    sink_err.emit(CoreEvent::Notification {
-                        level,
-                        message: line,
-                    });
-                }
-            }
-            let error = ytdlp_challenge(error, challenge_failed);
-            with_warnings(error, &warnings)
-        });
-
-        let mut exit_status: Option<std::process::ExitStatus> = None;
+        let mut status: Option<std::process::ExitStatus> = None;
         let mut detached = false;
 
         loop {
             tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-            let mut guard = self.downloads.lock().map_err(|_| Error::Lock)?;
-
-            if !guard.contains_key(&id) {
+            let mut g = self.downloads.lock().map_err(|_| Error::Lock)?;
+            if !g.contains_key(&id) {
                 detached = true;
                 break;
             }
-
-            match guard.get_mut(&id).unwrap().child.try_wait() {
-                Ok(Some(status)) => {
-                    exit_status = Some(status);
-                    guard.remove(&id);
+            match g.get_mut(&id).unwrap().child.try_wait() {
+                Ok(Some(s)) => {
+                    status = Some(s);
+                    g.remove(&id);
                     break;
                 }
                 Err(_) => {
-                    // Don't leave an orphan if reaping fails.
-                    if let Some(mut entry) = guard.remove(&id) {
-                        let _ = entry.child.start_kill();
+                    if let Some(mut e) = g.remove(&id) {
+                        let _ = e.child.start_kill();
                     }
                     break;
                 }
@@ -1279,69 +961,191 @@ impl Engine {
             }
         }
 
-        let (_, err) = tokio::join!(out_handle, err_handle);
+        let (_, err) = tokio::join!(out_h, err_h);
         if detached {
-            return Ok(DownloadOutcome::Detached);
+            return Ok(Outcome::Detached);
         }
-        let error = err.unwrap_or_default();
-        let filename_error = filename_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let err = err.unwrap_or_default();
+        let name_err = name_err.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
         if backend == Backend::GalleryDl {
-            self.postprocess_directlink(base_dir)?;
-
-            // gallery-dl moves direct links after downloading, so the paths the
-            // reader saw are no longer where the file ended up.
-            let mut files = output_files.lock().unwrap_or_else(|e| e.into_inner());
-            for file in files.iter_mut() {
-                if let Some(name) = file.strip_prefix("directlink/") {
-                    let domain = name.split('_').next().unwrap_or("unknown");
-                    *file = format!("{domain}/{name}");
+            self.postprocess_directlink(base)?;
+            // Rewrite paths moved out of `directlink/` by `postprocess_directlink`.
+            let mut list = files.lock().unwrap_or_else(|e| e.into_inner());
+            for f in list.iter_mut() {
+                if let Some(name) = f.strip_prefix("directlink/") {
+                    let dom = name.split('_').next().unwrap_or("unknown");
+                    *f = format!("{dom}/{name}");
                 }
             }
         }
 
-        if let Some(message) = filename_error {
-            let keep_files = !long_dir(&message)
-                && !output_files
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_empty();
-            if !keep_files {
-                return Err(message.into());
+        if let Some(msg) = name_err {
+            let keep = !long_dir(&msg) && !files.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            if !keep {
+                return Err(msg.into());
             }
-            println!(
-                "[MediaMagnet] Skipped a file with an overlong name, keeping the others: {}",
-                message
-            );
-            return Ok(DownloadOutcome::Finished(collect_files(
-                base_dir,
-                &output_files,
-                started_at,
-            )?));
+            println!("[MediaMagnet] Skipped a file with an overlong name, keeping the others: {msg}");
+            return Ok(Outcome::Finished(collect_files(base, &files, started_at)?));
         }
 
-        if let Some(status) = exit_status {
-            if !status.success() && !already_downloaded.load(Ordering::Relaxed) {
-                if !error.trim().is_empty() {
-                    return Err(error.into());
+        if let Some(s) = status {
+            if !s.success() && !done.load(Ordering::Relaxed) {
+                if !err.trim().is_empty() {
+                    return Err(err.into());
+                }
+                return Err(Error::Msg(format!(
+                    "{} process exited with error ({s})",
+                    backend.as_str()
+                )));
+            }
+        }
+
+        Ok(Outcome::Finished(collect_files(base, &files, started_at)?))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_out(
+        &self,
+        mut rdr: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        backend: Backend,
+        id: String,
+        base: PathBuf,
+        total: usize,
+        done: Arc<AtomicBool>,
+        files: Arc<Mutex<Vec<String>>>,
+        name_err: Arc<Mutex<Option<String>>>,
+    ) -> tokio::task::JoinHandle<()> {
+        let sink = self.sink.clone();
+        tokio::spawn(async move {
+            match backend {
+                Backend::SpotDl => {
+                    let mut songs: i32 = 1;
+                    while let Ok(Some(line)) = rdr.next_line().await {
+                        println!("[spotdl] {line}");
+                        if let Some(rest) = line.strip_prefix("Found ") {
+                            if let Some(n) = rest.split_whitespace().next().and_then(|s| s.parse().ok()) {
+                                songs = n;
+                            }
+                            continue;
+                        }
+                        let t = line.trim();
+                        if t.ends_with("complete") {
+                            if let Some((num, rest)) = t.split_once('/') {
+                                let d = num.trim().parse::<i32>();
+                                let tot = rest.split_whitespace().next().unwrap_or("0").parse::<i32>();
+                                if let (Ok(d), Ok(tot)) = (d, tot) {
+                                    if tot > 0 {
+                                        songs = tot;
+                                    }
+                                    let pct = ((d as f64 / songs.max(1) as f64) * 100.0).min(100.0);
+                                    sink.emit(CoreEvent::DownloadProgress { id: id.clone(), value: pct });
+                                    sink.emit(CoreEvent::DownloadStatus {
+                                        id: id.clone(),
+                                        value: format!("{}/{} complete", d as u64, tot as u64),
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                        if !line.contains("other audio") || !line.contains("http") {
+                            sink.emit(CoreEvent::DownloadStatus { id: id.clone(), value: line });
+                        }
+                    }
+                    sink.emit(CoreEvent::DownloadProgress { id, value: 100.0 });
+                }
+                Backend::YtDlp => {
+                    while let Ok(Some(line)) = rdr.next_line().await {
+                        if !line.trim_start().starts_with('{') && record_output_file(&files, &base, &line) {
+                            println!("{line:#}");
+                            continue;
+                        }
+                        if !line.contains('{') {
+                            println!("{line:#}");
+                        }
+                        if line.contains("has already been downloaded") {
+                            done.store(true, Ordering::Relaxed);
+                        }
+                        handle_ytdlp_line(&sink, &id, line);
+                    }
+                }
+                Backend::GalleryDl => {
+                    let mut count = 0usize;
+                    while let Ok(Some(line)) = rdr.next_line().await {
+                        if too_long(&line) {
+                            if let Ok(mut slot) = name_err.lock() {
+                                *slot = Some(line.clone());
+                            }
+                        }
+                        record_output_file(&files, &base, &line);
+                        sink.emit(CoreEvent::DownloadStatus { id: id.clone(), value: line.clone() });
+                        if !line.trim_start().starts_with('#') && !line.trim().is_empty() {
+                            count += 1;
+                            let pct = if total > 0 { (count as f64 / total as f64) * 100.0 } else { 0.0 };
+                            sink.emit(CoreEvent::DownloadProgress { id: id.clone(), value: pct.min(100.0) });
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn spawn_err(
+        self: &Arc<Self>,
+        mut rdr: tokio::io::Lines<BufReader<tokio::process::ChildStderr>>,
+        backend: Backend,
+        id: String,
+        name_err: Arc<Mutex<Option<String>>>,
+    ) -> tokio::task::JoinHandle<String> {
+        let sink = self.sink.clone();
+        let eng = self.clone();
+        tokio::spawn(async move {
+            let mut err = String::new();
+            let mut ch_err = false;
+            let mut warns: Vec<String> = Vec::new();
+
+            while let Ok(Some(line)) = rdr.next_line().await {
+                println!("{line:#}");
+                let lc = line.to_lowercase();
+                if lc.contains("n challenge solving failed") {
+                    ch_err = true;
+                }
+                let clean = strip_ansi_codes(&line);
+                let w = clean.trim();
+                if w.to_lowercase().starts_with("warning") && !warns.iter().any(|x| x == w) {
+                    warns.push(w.to_string());
+                }
+                if too_long(&line) {
+                    if let Ok(mut slot) = name_err.lock() {
+                        *slot = Some(line.clone());
+                    }
+                    // Long directories fail every remaining file, so stop early.
+                    if long_dir(&line) {
+                        if let Ok(mut g) = eng.downloads.lock() {
+                            if let Some(e) = g.get_mut(&id) {
+                                let _ = e.child.start_kill();
+                            }
+                        }
+                    }
+                }
+                if lc.contains("[error") || lc.contains("error:") {
+                    err = line.clone();
+                }
+                if backend != Backend::YtDlp || lc.contains("downloaded") || lc.contains("merged") {
+                    sink.emit(CoreEvent::DownloadStatus { id: id.clone(), value: line });
                 } else {
-                    return Err(Error::Msg(format!(
-                        "{} process exited with error ({})",
-                        backend.as_str(),
-                        status
-                    )));
+                    let level = if lc.starts_with("error") {
+                        NotificationLevel::Error
+                    } else if lc.starts_with("warning") {
+                        NotificationLevel::Warning
+                    } else {
+                        NotificationLevel::Info
+                    };
+                    sink.emit(CoreEvent::Notification { level, message: line });
                 }
             }
-        }
-
-        Ok(DownloadOutcome::Finished(collect_files(
-            base_dir,
-            &output_files,
-            started_at,
-        )?))
+            with_warnings(ytdlp_challenge(err, ch_err), &warns)
+        })
     }
 
     fn postprocess_directlink(&self, base_dir: &Path) -> Result<()> {
@@ -1473,219 +1277,203 @@ impl Engine {
         Ok(())
     }
 
-    pub async fn pause(&self, id: &str) -> Result<()> {
-        let entry = self.downloads.lock().map_err(|_| Error::Lock)?.remove(id);
-
-        match entry {
-            Some(mut entry) => {
-                entry
-                    .child
-                    .kill()
-                    .await
-                    .map_err(|e| Error::Msg(format!("Kill failed: {}", e)))?;
-                entry
-                    .child
-                    .wait()
-                    .await
-                    .map_err(|e| Error::Msg(format!("Wait failed: {}", e)))?;
-                if let Ok(mut guard) = self.retained.lock() {
-                    guard.insert(
-                        id.to_string(),
-                        RetainedJob {
-                            backend: entry.backend,
-                            base_dir: entry.base_dir.clone(),
-                            url: entry.url.clone(),
-                            spec: entry.spec.clone(),
-                            outputs: entry.outputs.clone(),
-                        },
-                    );
-                }
-                self.status(id, "Paused");
-                self.emit(CoreEvent::DownloadState {
-                    id: id.to_string(),
-                    state: DownloadState::Paused,
-                });
-                Ok(())
-            }
-            None => Err(Error::Msg(format!("No active download with id: {}", id))),
+    async fn cleanup_job(
+        &self,
+        base: &Path,
+        url: &str,
+        backend: Backend,
+        spec: &JobSpec,
+        files: &Arc<Mutex<Vec<String>>>,
+    ) {
+        let list = files.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        clean_output_dirs(base, &list);
+        if let Err(e) = self.clean_tempfiles(base, url, backend, spec).await {
+            eprintln!("[MediaMagnet] Cleanup failed: {e}");
         }
     }
 
-    pub async fn cancel(&self, id: &str) -> Result<()> {
-        let (entry, retained, should_emit) = {
-            let mut downloads = self.downloads.lock().map_err(|_| Error::Lock)?;
-            let mut retained_map = self.retained.lock().map_err(|_| Error::Lock)?;
-            let cancelling = self.cancelling.lock().map_err(|_| Error::Lock)?;
-            let mut cancelled = self.cancelled.lock().map_err(|_| Error::Lock)?;
-
-            let entry = downloads.remove(id);
-            let retained = retained_map.remove(id);
-            let running = cancelling.contains(id);
-
-            let should_emit = if entry.is_some() || retained.is_some() {
-                if running {
-                    cancelled.insert(id.to_string());
-                }
-                true
-            } else if running {
-                cancelled.insert(id.to_string())
-            } else {
-                false
-            };
-
-            (entry, retained, should_emit)
-        };
-
-        if !should_emit {
-            return Ok(());
-        }
-
-        if let Some(mut entry) = entry {
-            let _ = entry.child.kill().await;
-            let _ = entry.child.wait().await;
-            let outputs = entry
-                .outputs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            clean_output_dirs(&entry.base_dir, &outputs);
-            let _ = self
-                .clean_tempfiles(&entry.base_dir, &entry.url, entry.backend, &entry.spec)
-                .await;
-        } else if let Some(job) = retained {
-            let outputs = job
-                .outputs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            clean_output_dirs(&job.base_dir, &outputs);
-            let _ = self
-                .clean_tempfiles(&job.base_dir, &job.url, job.backend, &job.spec)
-                .await;
-        }
-
+    fn emit_cancelled(&self, id: &str, msg: &str) {
         self.emit(CoreEvent::DownloadError {
             id: id.to_string(),
-            value: "Download cancelled and files permanently deleted".into(),
+            value: msg.into(),
         });
         self.emit(CoreEvent::DownloadState {
             id: id.to_string(),
             state: DownloadState::Cancelled,
         });
+    }
+
+    pub async fn pause(&self, id: &str) -> Result<()> {
+        let Some(mut entry) = self.downloads.lock().map_err(|_| Error::Lock)?.remove(id) else {
+            return Err(Error::Msg(format!("No active download with id: {id}")));
+        };
+        entry.child.kill().await.map_err(|e| Error::Msg(format!("Kill failed: {e}")))?;
+        entry.child.wait().await.map_err(|e| Error::Msg(format!("Wait failed: {e}")))?;
+        if let Ok(mut g) = self.retained.lock() {
+            g.insert(
+                id.to_string(),
+                RetainedJob {
+                    backend: entry.backend,
+                    base: entry.base,
+                    url: entry.url,
+                    spec: entry.spec,
+                    files: entry.files,
+                },
+            );
+        }
+        self.status(id, "Paused");
+        self.emit(CoreEvent::DownloadState {
+            id: id.to_string(),
+            state: DownloadState::Paused,
+        });
+        Ok(())
+    }
+
+    pub async fn cancel(&self, id: &str) -> Result<()> {
+        let (entry, retained, emit) = {
+            let mut dl = self.downloads.lock().map_err(|_| Error::Lock)?;
+            let mut ret = self.retained.lock().map_err(|_| Error::Lock)?;
+            let live = self.live.lock().map_err(|_| Error::Lock)?;
+            let mut can = self.cancelled.lock().map_err(|_| Error::Lock)?;
+
+            let entry = dl.remove(id);
+            let retained = ret.remove(id);
+            let running = live.contains(id);
+            let emit = if entry.is_some() || retained.is_some() {
+                if running {
+                    can.insert(id.to_string());
+                }
+                true
+            } else {
+                running && can.insert(id.to_string())
+            };
+            (entry, retained, emit)
+        };
+
+        if !emit {
+            return Ok(());
+        }
+        if let Some(mut e) = entry {
+            let _ = e.child.kill().await;
+            let _ = e.child.wait().await;
+            self.cleanup_job(&e.base, &e.url, e.backend, &e.spec, &e.files).await;
+        } else if let Some(j) = retained {
+            self.cleanup_job(&j.base, &j.url, j.backend, &j.spec, &j.files).await;
+        }
+        self.emit_cancelled(id, "Download cancelled and files permanently deleted");
         Ok(())
     }
 
     pub fn is_retained(&self, id: &str) -> bool {
-        self.retained
-            .lock()
-            .map(|guard| guard.contains_key(id))
-            .unwrap_or(false)
+        self.retained.lock().map(|g| g.contains_key(id)).unwrap_or(false)
     }
 
     pub async fn cancel_all(&self) -> Result<()> {
         let (children, paused, pending) = {
-            let mut downloads = self.downloads.lock().map_err(|_| Error::Lock)?;
-            let mut retained_map = self.retained.lock().map_err(|_| Error::Lock)?;
-            let cancelling = self.cancelling.lock().map_err(|_| Error::Lock)?;
-            let mut cancelled = self.cancelled.lock().map_err(|_| Error::Lock)?;
+            let mut dl = self.downloads.lock().map_err(|_| Error::Lock)?;
+            let mut ret = self.retained.lock().map_err(|_| Error::Lock)?;
+            let live = self.live.lock().map_err(|_| Error::Lock)?;
+            let mut can = self.cancelled.lock().map_err(|_| Error::Lock)?;
 
-            let children: Vec<(String, ActiveDownload)> = downloads.drain().collect();
-            let paused: Vec<(String, RetainedJob)> = retained_map.drain().collect();
+            let children: Vec<(String, ActiveDownload)> = dl.drain().collect();
+            let paused: Vec<(String, RetainedJob)> = ret.drain().collect();
             for (id, _) in &children {
-                if cancelling.contains(id) {
-                    cancelled.insert(id.clone());
+                if live.contains(id) {
+                    can.insert(id.clone());
                 }
             }
-            let pending: Vec<String> = cancelling
+            let pending: Vec<String> = live
                 .iter()
                 .filter(|id| !children.iter().any(|(cid, _)| cid == *id))
-                .filter(|id| cancelled.insert((*id).clone()))
+                .filter(|id| can.insert((*id).clone()))
                 .cloned()
                 .collect();
             (children, paused, pending)
         };
 
-        for (id, mut entry) in children {
-            if let Err(e) = entry.child.kill().await {
-                eprintln!("[MediaMagnet] Failed to kill {}: {}", id, e);
+        for (id, mut e) in children {
+            if let Err(err) = e.child.kill().await {
+                eprintln!("[MediaMagnet] Failed to kill {id}: {err}");
             }
-            let _ = entry.child.wait().await;
-            let outputs = entry
-                .outputs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            clean_output_dirs(&entry.base_dir, &outputs);
-
-            // Match `cancel`: leave no partial files behind.
-            if let Err(e) = self
-                .clean_tempfiles(&entry.base_dir, &entry.url, entry.backend, &entry.spec)
-                .await
-            {
-                eprintln!("[MediaMagnet] Cleanup failed during cancel-all: {}", e);
-            }
-
-            self.emit(CoreEvent::DownloadError {
-                id: id.clone(),
-                value: "Download cancelled".into(),
-            });
-            self.emit(CoreEvent::DownloadState {
-                id,
-                state: DownloadState::Cancelled,
-            });
+            let _ = e.child.wait().await;
+            self.cleanup_job(&e.base, &e.url, e.backend, &e.spec, &e.files).await;
+            self.emit_cancelled(&id, "Download cancelled");
         }
-
-        for (id, job) in paused {
-            let outputs = job
-                .outputs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            clean_output_dirs(&job.base_dir, &outputs);
-            let _ = self
-                .clean_tempfiles(&job.base_dir, &job.url, job.backend, &job.spec)
-                .await;
-            self.emit(CoreEvent::DownloadError {
-                id: id.clone(),
-                value: "Download cancelled".into(),
-            });
-            self.emit(CoreEvent::DownloadState {
-                id,
-                state: DownloadState::Cancelled,
-            });
+        for (id, j) in paused {
+            self.cleanup_job(&j.base, &j.url, j.backend, &j.spec, &j.files).await;
+            self.emit_cancelled(&id, "Download cancelled");
         }
-
         for id in pending {
-            self.emit(CoreEvent::DownloadError {
-                id: id.clone(),
-                value: "Download cancelled".into(),
-            });
-            self.emit(CoreEvent::DownloadState {
-                id,
-                state: DownloadState::Cancelled,
-            });
+            self.emit_cancelled(&id, "Download cancelled");
         }
-
         Ok(())
     }
 
     pub fn active_ids(&self) -> Vec<String> {
-        let Ok(downloads) = self.downloads.lock() else {
+        let Ok(dl) = self.downloads.lock() else {
             return Vec::new();
         };
-        let Ok(cancelling) = self.cancelling.lock() else {
-            return downloads.keys().cloned().collect();
-        };
-        let Ok(cancelled) = self.cancelled.lock() else {
-            return downloads.keys().cloned().collect();
-        };
-        let mut ids: Vec<String> = downloads.keys().cloned().collect();
-        for id in cancelling.iter() {
-            if !cancelled.contains(id) && !ids.contains(id) {
-                ids.push(id.clone());
+        let mut ids: Vec<String> = dl.keys().cloned().collect();
+        if let (Ok(live), Ok(can)) = (self.live.lock(), self.cancelled.lock()) {
+            for id in live.iter() {
+                if !can.contains(id) && !ids.contains(id) {
+                    ids.push(id.clone());
+                }
             }
         }
         ids
+    }
+}
+
+fn with_probe(err: String, probe: Option<&str>) -> String {
+    match probe {
+        Some(r) => format!("{err} (yt-dlp: {r})"),
+        None => err,
+    }
+}
+
+fn handle_ytdlp_line(sink: &SharedEventSink, id: &str, line: String) {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&line) else {
+        sink.emit(CoreEvent::DownloadStatus {
+            id: id.to_string(),
+            value: line,
+        });
+        return;
+    };
+    match json.get("status").and_then(|s| s.as_str()) {
+        Some("downloading") => {
+            if let Some(pct) = json.get("_percent").and_then(|p| p.as_f64()) {
+                sink.emit(CoreEvent::DownloadProgress {
+                    id: id.to_string(),
+                    value: pct,
+                });
+                let mut msg = String::new();
+                if let Some(p) = json.get("_percent_str").and_then(|p| p.as_str()) {
+                    write!(msg, "Downloading: {}", strip_ansi_codes(p)).ok();
+                }
+                if let Some(s) = json.get("_speed_str").and_then(|s| s.as_str()) {
+                    write!(msg, " Speed: {}", strip_ansi_codes(s)).ok();
+                }
+                if let Some(e) = json.get("_eta_str").and_then(|e| e.as_str()) {
+                    write!(msg, " ETA: {}", strip_ansi_codes(e)).ok();
+                }
+                sink.emit(CoreEvent::DownloadStatus {
+                    id: id.to_string(),
+                    value: msg,
+                });
+            }
+        }
+        Some("finished") => {
+            sink.emit(CoreEvent::DownloadProgress {
+                id: id.to_string(),
+                value: 100.0,
+            });
+            sink.emit(CoreEvent::DownloadStatus {
+                id: id.to_string(),
+                value: "Download finished".into(),
+            });
+        }
+        _ => {}
     }
 }
 

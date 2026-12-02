@@ -64,10 +64,7 @@ const EVENT_TYPES = [
   "notification",
 ] as const;
 
-/**
- * Subscribe to `/api/v1/events`. Browser only: `EventSource` carries the
- * token as a query parameter because it cannot set headers.
- */
+/** Subscribe to `/api/v1/events` (browser `EventSource` passes token via query). */
 export function subscribeEvents(options: EventOptions): Unsubscribe {
   const url = new URL(`${apiRoot(options.baseUrl)}/events`);
   if (options.token) url.searchParams.set("token", options.token);

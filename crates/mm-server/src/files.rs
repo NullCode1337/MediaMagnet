@@ -298,9 +298,7 @@ pub async fn serve(
             ))
         };
 
-    // Output files disappear once a client has received them in full. A range
-    // request may be one seek in a longer session, so it leaves the file for
-    // the expiry sweep instead.
+    // Delete full responses after delivery; range requests rely on the TTL sweep.
     let stream = match delete_after {
         Some(delete) if full_response => {
             let cleanup = DeleteOnComplete {

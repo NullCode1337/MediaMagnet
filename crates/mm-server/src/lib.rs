@@ -80,9 +80,7 @@ fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).map(PathBuf::from)
 }
 
-/// Archives built with `--with-tools` keep their tools in `binaries/` beside the
-/// executable, so that directory is used when `MM_BINARIES_DIR` is unset. A bare
-/// executable has no such directory and resolves tools from `PATH` instead.
+/// Checks `MM_BINARIES_DIR`, then `binaries/` beside the executable; otherwise uses `PATH`.
 fn binaries_dir() -> Option<PathBuf> {
     if let Some(dir) = env_path("MM_BINARIES_DIR") {
         return Some(dir);
@@ -96,9 +94,7 @@ impl Config {
         Self::from_env_with_binaries(None)
     }
 
-    /// Like [`from_env`], but a host that knows where its bundled tools live
-    /// (the desktop app) can pass that directory instead of relying on the
-    /// layout beside the executable.
+    /// Builds config from env, optionally overriding the bundled tools directory.
     pub fn from_env_with_binaries(bundled: Option<PathBuf>) -> Result<Self, String> {
         let bind = std::env::var("MM_BIND")
             .unwrap_or_else(|_| "0.0.0.0:8080".into())

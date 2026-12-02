@@ -48,9 +48,7 @@ fn presented_token(request: &Request) -> Option<String> {
     if let Some(value) = bearer_token(request.headers()) {
         return Some(value.to_string());
     }
-    // `EventSource` and a plain download link cannot set headers, so those GET
-    // routes also accept `?token=`. No other request may carry a token in the
-    // URL, so it cannot end up in logs for ordinary API calls.
+    // Query tokens are limited to EventSource and file download GET routes.
     if !query_token_allowed(request.method(), request.uri().path()) {
         return None;
     }
@@ -71,10 +69,7 @@ fn api_path(path: &str) -> &str {
     path.strip_prefix("/api/v1").unwrap_or(path)
 }
 
-/// `EventSource` retries a failed stream every few seconds, so counting those
-/// failures would let one stale token in an open tab exhaust the budget and then
-/// block the prompt that fixes it. Stream failures still need a valid token and
-/// are still refused while the address is locked out for other reasons.
+/// EventSource retries automatically; skip `/events` when counting lockout failures.
 fn counts_towards_lockout(method: &Method, path: &str) -> bool {
     let stream = method == Method::GET || method == Method::HEAD;
     !(stream && api_path(path) == "/events")
