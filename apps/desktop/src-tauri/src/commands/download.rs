@@ -75,3 +75,18 @@ pub fn clear_failed_downloads(app: State<'_, App>) -> Result<(), String> {
         .clear_failed_downloads()
         .map_err(|e| e.to_string())
 }
+
+#[tauri::command]
+pub fn pending_downloads(app: State<'_, App>) -> Vec<mm_core::pending::PendingDownload> {
+    app.engine.pending_downloads()
+}
+
+#[tauri::command]
+pub fn save_pending_downloads(
+    app: State<'_, App>,
+    jobs: Vec<mm_core::pending::PendingDownload>,
+) -> Result<(), String> {
+    app.engine
+        .save_pending_downloads(&jobs)
+        .map_err(|e| e.to_string())
+}

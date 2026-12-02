@@ -138,6 +138,13 @@ export interface DownloadTask {
   overrides?: Partial<Config> | null;
 }
 
+/** A job that was still downloading or paused when the app last closed. */
+export interface PendingDownload {
+  url: string;
+  backend?: DownloadBackend | null;
+  overrides?: Partial<Config> | null;
+}
+
 export interface HistoryItem {
   id?: string;
   url: string;

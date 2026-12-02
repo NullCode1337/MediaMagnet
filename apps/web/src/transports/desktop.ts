@@ -19,6 +19,7 @@ import type {
   CookieInput,
   DownloadOptions,
   OpenOptions,
+  PendingDownload,
   SaveOptions,
   ToolInfo,
   ToolUpdateResult,
@@ -117,6 +118,9 @@ export function createDesktopTransport(): Transport {
     cancelAll: () => invoke("cancel_all_downloads"),
     pendingFailedDownloads: () => invoke<string[]>("pending_failed_downloads"),
     clearFailedDownloads: () => invoke("clear_failed_downloads"),
+    pendingDownloads: () => invoke<PendingDownload[]>("pending_downloads"),
+    savePendingDownloads: (jobs) =>
+      invoke("save_pending_downloads", { jobs }),
 
     settings: () => invoke<AnyConfig>("settings", { action: "check" }),
     updateSettings: (config) =>

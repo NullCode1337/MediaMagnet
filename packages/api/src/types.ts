@@ -1,4 +1,4 @@
-import type { AnyConfig, DownloadOptions } from "./config";
+import type { AnyConfig, DownloadOptions, PendingDownload } from "./config";
 
 export interface CookieInput {
   type: "FilePath" | "Content";
@@ -106,6 +106,10 @@ export interface Transport extends Environment {
   pendingFailedDownloads?(): Promise<string[]>;
   /** Forgets the saved failed-download URLs. */
   clearFailedDownloads?(): Promise<void>;
+  /** Jobs that were still downloading or paused when the desktop app closed. */
+  pendingDownloads?(): Promise<PendingDownload[]>;
+  /** Replaces the saved list of unfinished jobs. */
+  savePendingDownloads?(jobs: PendingDownload[]): Promise<void>;
 
   // settings
   settings(): Promise<AnyConfig>;

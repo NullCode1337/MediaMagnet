@@ -8,6 +8,7 @@ pub mod events;
 pub mod failed;
 pub mod files;
 pub mod host;
+pub mod pending;
 pub mod policy;
 pub mod runtime;
 pub mod settings;

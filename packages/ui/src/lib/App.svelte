@@ -6,6 +6,7 @@
     DownloadOptions,
     DownloadTask,
     HistoryItem,
+    PendingDownload,
     TransportEvent,
   } from "@mediamagnet/api";
 
@@ -50,6 +51,8 @@
 
   let failedOpen = $state(false);
   let failedUrls = $state<string[]>([]);
+  let pendingReady = $state(false);
+  let savedPendingKey = "";
 
   let anyDownloading = $derived(tasks.some((t) => t.isDownloading));
   let headlessProgress = $derived(
@@ -220,8 +223,68 @@
     }
   }
 
+  /** Restarts jobs that were still downloading or paused when the app closed. */
+  async function restorePendingDownloads() {
+    if (transport.kind !== "desktop" || !transport.pendingDownloads) {
+      pendingReady = true;
+      return;
+    }
+    try {
+      const jobs = await transport.pendingDownloads();
+      const resumed = jobs.filter(
+        (job) => job.url && !tasks.some((task) => task.url === job.url),
+      );
+      for (const job of resumed) {
+        await startDownload(job.url, undefined, {
+          backend: job.backend ?? null,
+          overrides: job.overrides ?? null,
+        });
+      }
+      if (resumed.length > 0) {
+        toast(
+          `Resuming ${resumed.length} download${resumed.length === 1 ? "" : "s"}…`,
+        );
+      }
+    } catch (err) {
+      console.error("[MediaMagnet] failed to restore downloads:", err);
+    } finally {
+      pendingReady = true;
+    }
+  }
+
+  const activePending = $derived(
+    tasks
+      .filter((task) => task.isDownloading || task.isPaused)
+      .map((task) => ({
+        url: task.url,
+        backend: task.backend ?? null,
+        overrides: task.overrides ?? null,
+      })),
+  );
+  const activePendingKey = $derived(JSON.stringify(activePending));
+
+  $effect(() => {
+    const key = activePendingKey;
+    if (
+      !pendingReady ||
+      transport.kind !== "desktop" ||
+      !transport.savePendingDownloads ||
+      key === savedPendingKey
+    ) {
+      return;
+    }
+    savedPendingKey = key;
+    const jobs = $state.snapshot(activePending) as PendingDownload[];
+    void transport
+      .savePendingDownloads(jobs)
+      .catch((err) =>
+        console.error("[MediaMagnet] failed to save pending downloads:", err),
+      );
+  });
+
   onMount(restoreJobs);
   onMount(checkFailedDownloads);
+  onMount(restorePendingDownloads);
 
   async function pasteOrDownload() {
     if (!urlInput) {

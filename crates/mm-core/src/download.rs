@@ -155,6 +155,7 @@ pub struct Engine {
     downloads: Mutex<HashMap<String, ActiveDownload>>,
     retained: Mutex<HashMap<String, RetainedJob>>,
     failed_lock: Mutex<()>,
+    pending_lock: Mutex<()>,
     semaphore: tokio::sync::Semaphore,
 }
 
@@ -175,6 +176,7 @@ impl Engine {
             downloads: Mutex::new(HashMap::new()),
             retained: Mutex::new(HashMap::new()),
             failed_lock: Mutex::new(()),
+            pending_lock: Mutex::new(()),
             semaphore: tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS),
         })
     }
@@ -218,6 +220,20 @@ impl Engine {
         if let Err(e) = crate::failed::append(&self.failed_downloads_path(), url) {
             eprintln!("[MediaMagnet] Could not save failed download {url}: {e}");
         }
+    }
+
+    fn pending_downloads_path(&self) -> PathBuf {
+        self.app_data_dir
+            .join(crate::pending::PENDING_DOWNLOADS_FILE)
+    }
+
+    pub fn pending_downloads(&self) -> Vec<crate::pending::PendingDownload> {
+        crate::pending::read(&self.pending_downloads_path())
+    }
+
+    pub fn save_pending_downloads(&self, jobs: &[crate::pending::PendingDownload]) -> Result<()> {
+        let _guard = self.pending_lock.lock();
+        crate::pending::write(&self.pending_downloads_path(), jobs)
     }
 
     pub fn runtime(&self) -> &ToolRuntime {
