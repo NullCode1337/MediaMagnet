@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -148,15 +148,18 @@ struct RetainedJob {
 struct LiveGuard {
     eng: Arc<Engine>,
     id: String,
+    generation: u64,
 }
 
 impl Drop for LiveGuard {
     fn drop(&mut self) {
         if let Ok(mut g) = self.eng.live.lock() {
-            g.remove(&self.id);
-        }
-        if let Ok(mut g) = self.eng.cancelled.lock() {
-            g.remove(&self.id);
+            if g.get(&self.id) == Some(&self.generation) {
+                g.remove(&self.id);
+                if let Ok(mut can) = self.eng.cancelled.lock() {
+                    can.remove(&self.id);
+                }
+            }
         }
     }
 }
@@ -169,7 +172,8 @@ pub struct Engine {
     sink: SharedEventSink,
     downloads: Mutex<HashMap<String, ActiveDownload>>,
     retained: Mutex<HashMap<String, RetainedJob>>,
-    live: Mutex<HashSet<String>>,
+    live: Mutex<HashMap<String, u64>>,
+    live_seq: AtomicU64,
     cancelled: Mutex<HashSet<String>>,
     failed_lock: Mutex<()>,
     pending_lock: Mutex<()>,
@@ -192,7 +196,8 @@ impl Engine {
             sink,
             downloads: Mutex::new(HashMap::new()),
             retained: Mutex::new(HashMap::new()),
-            live: Mutex::new(HashSet::new()),
+            live: Mutex::new(HashMap::new()),
+            live_seq: AtomicU64::new(1),
             cancelled: Mutex::new(HashSet::new()),
             failed_lock: Mutex::new(()),
             pending_lock: Mutex::new(()),
@@ -640,12 +645,14 @@ impl Engine {
         if let Ok(mut g) = self.cancelled.lock() {
             g.remove(&id);
         }
+        let generation = self.live_seq.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut g) = self.live.lock() {
-            g.insert(id.clone());
+            g.insert(id.clone(), generation);
         }
         let _flight = LiveGuard {
             eng: self.clone(),
             id: id.clone(),
+            generation,
         };
         let lc = req.url.to_lowercase();
 
@@ -936,6 +943,7 @@ impl Engine {
         );
 
         let mut status: Option<std::process::ExitStatus> = None;
+        let mut wait_err: Option<std::io::Error> = None;
         let mut detached = false;
 
         loop {
@@ -951,7 +959,8 @@ impl Engine {
                     g.remove(&id);
                     break;
                 }
-                Err(_) => {
+                Err(e) => {
+                    wait_err = Some(e);
                     if let Some(mut e) = g.remove(&id) {
                         let _ = e.child.start_kill();
                     }
@@ -987,6 +996,13 @@ impl Engine {
             }
             println!("[MediaMagnet] Skipped a file with an overlong name, keeping the others: {msg}");
             return Ok(Outcome::Finished(collect_files(base, &files, started_at)?));
+        }
+
+        if let Some(e) = wait_err {
+            if !err.trim().is_empty() {
+                return Err(err.into());
+            }
+            return Err(e.into());
         }
 
         if let Some(s) = status {
@@ -1214,7 +1230,9 @@ impl Engine {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let target = base.join(Path::new(line).file_name().unwrap_or_default());
+                    let Some(target) = temp_target(base, line) else {
+                        continue;
+                    };
                     for suffix in ["part", "ytdl"] {
                         let path = match target.extension() {
                             Some(ext) => target.with_extension(format!(
@@ -1338,7 +1356,7 @@ impl Engine {
 
             let entry = dl.remove(id);
             let retained = ret.remove(id);
-            let running = live.contains(id);
+            let running = live.contains_key(id);
             let emit = if entry.is_some() || retained.is_some() {
                 if running {
                     can.insert(id.to_string());
@@ -1378,12 +1396,12 @@ impl Engine {
             let children: Vec<(String, ActiveDownload)> = dl.drain().collect();
             let paused: Vec<(String, RetainedJob)> = ret.drain().collect();
             for (id, _) in &children {
-                if live.contains(id) {
+                if live.contains_key(id) {
                     can.insert(id.clone());
                 }
             }
             let pending: Vec<String> = live
-                .iter()
+                .keys()
                 .filter(|id| !children.iter().any(|(cid, _)| cid == *id))
                 .filter(|id| can.insert((*id).clone()))
                 .cloned()
@@ -1415,7 +1433,7 @@ impl Engine {
         };
         let mut ids: Vec<String> = dl.keys().cloned().collect();
         if let (Ok(live), Ok(can)) = (self.live.lock(), self.cancelled.lock()) {
-            for id in live.iter() {
+            for id in live.keys() {
                 if !can.contains(id) && !ids.contains(id) {
                     ids.push(id.clone());
                 }
@@ -1696,6 +1714,21 @@ fn collect_files(
     files.sort();
     files.dedup();
     Ok(files)
+}
+
+fn temp_target(base: &Path, line: &str) -> Option<PathBuf> {
+    let candidate = Path::new(line);
+    if candidate.is_absolute() {
+        return Some(candidate.to_path_buf());
+    }
+    let has_parent = candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir));
+    if has_parent {
+        candidate.file_name().map(|name| base.join(name))
+    } else {
+        Some(base.join(candidate))
+    }
 }
 
 fn clean_output_dirs(base: &Path, outputs: &[String]) {

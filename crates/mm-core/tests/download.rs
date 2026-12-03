@@ -434,3 +434,76 @@ async fn skipped_non_original_emits_state_finished_without_download_finished() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn pause_then_immediate_resume_keeps_job_cancellable() {
+    let root = test_temp_dir("pause-resume-cancel");
+    let sink = Arc::new(RecordingSink::default());
+    let engine = engine_with_fake_ytdlp(&root, sink.clone(), 0.5);
+    let out_dir = root.join("downloads");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let id = "job-pause-resume".to_string();
+    let req = DownloadRequest {
+        id: id.clone(),
+        url: "https://example.com/video".into(),
+        backend: Some(Backend::YtDlp),
+        base_dir: out_dir.clone(),
+        settings: None,
+        cookies: None,
+        overrides: None,
+    };
+    let first = tokio::spawn({
+        let engine = engine.clone();
+        let req = req.clone();
+        async move { engine.run_job(req).await }
+    });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !engine.active_ids().iter().any(|active| active == &id) {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    while engine.pause(&id).await.is_err() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let resumed = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .run_job(DownloadRequest {
+                    backend: None,
+                    ..req
+                })
+                .await;
+        }
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        engine.active_ids().iter().any(|active| active == &id),
+        "resumed job dropped from active_ids"
+    );
+    engine.cancel(&id).await.unwrap();
+
+    first.await.unwrap();
+    resumed.await.unwrap();
+
+    let events = sink.snapshot();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            CoreEvent::DownloadState {
+                id: eid,
+                state: DownloadState::Cancelled
+            } if eid == &id
+        )),
+        "expected Cancelled event, got {:?}",
+        events
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
