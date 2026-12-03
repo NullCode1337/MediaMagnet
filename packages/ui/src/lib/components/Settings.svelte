@@ -25,20 +25,11 @@
     triggerClass = undefined,
   } = $props();
   let activeTab = $state("general");
-  let windowWidth = $state(
-    typeof window !== "undefined" ? window.innerWidth : 1200,
-  );
   let mobileView = $state<"list" | "content">("list");
   let mainEl = $state<HTMLElement | null>(null);
   let navTick = $state(0);
 
-  $effect(() => {
-    const onResize = () => (windowWidth = window.innerWidth);
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  });
-
-  const isMobile = $derived(windowWidth < 640);
+  const isMobile = $derived(uiState.innerWidth < 640);
 
   $effect(() => {
     if (!isMobile) return;
@@ -50,7 +41,7 @@
     });
   });
 
-  const isFullscreen = $derived(windowWidth < 1000);
+  const isFullscreen = $derived(uiState.innerWidth < 1000);
 
   function openTab(id: string) {
     activeTab = id;

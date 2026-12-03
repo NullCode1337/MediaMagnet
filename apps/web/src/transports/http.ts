@@ -303,7 +303,12 @@ export function createHttpTransport(
       common = common.slice(0, i);
     }
     const base = common.at(-1) ?? dirs[0]?.at(0) ?? id;
-    return `${base.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").slice(0, 120) || id}.zip`;
+    const clean = Array.from(base, (ch) =>
+      ch.charCodeAt(0) < 32 || '<>:"/\\|?*'.includes(ch) ? "_" : ch,
+    )
+      .join("")
+      .slice(0, 120);
+    return `${clean || id}.zip`;
   }
 
   function saveJobArchive(id: string, name: string) {
@@ -596,8 +601,15 @@ export function createHttpTransport(
         ];
         for (const type of types) {
           source.addEventListener(type, (message) => {
-            const event = JSON.parse((message as MessageEvent).data) as
-              Record<string, unknown>;
+            let event: Record<string, unknown>;
+            try {
+              event = JSON.parse((message as MessageEvent).data) as Record<
+                string,
+                unknown
+              >;
+            } catch {
+              return;
+            }
             if (event.type === "download-finished") {
               autoSaveFinishedJob(String(event.id ?? ""), event.files);
             } else if (event.type === "download-error") {
@@ -689,6 +701,7 @@ export function createHttpTransport(
     readTextFile: async (path) => {
       const file = pickedFiles.get(path);
       if (!file) throw new Error("the selected file is no longer available");
+      pickedFiles.delete(path);
       return file.text();
     },
     writeTextFile: async (path, contents) => writeFile(path, contents),

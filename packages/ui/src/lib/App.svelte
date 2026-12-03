@@ -77,8 +77,8 @@
 
   function updateTask(id: string, patch: Partial<DownloadTask>) {
     // Events also arrive for jobs owned by other tabs.
-    if (!tasks.some((t) => t.id === id)) return;
-    tasks = tasks.map((t) => (t.id === id ? { ...t, ...patch } : t));
+    const task = tasks.find((t) => t.id === id);
+    if (task) Object.assign(task, patch);
   }
 
   function removeTask(id: string) {
