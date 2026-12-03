@@ -309,7 +309,9 @@ fn client_key(request: &Request, trust_proxy: bool) -> IpAddr {
         // entry is the one a client cannot forge.
         if let Some(ip) = request
             .headers()
-            .get("x-forwarded-for")
+            .get_all("x-forwarded-for")
+            .iter()
+            .next_back()
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.rsplit(',').next())
             .and_then(|value| value.trim().parse::<IpAddr>().ok())

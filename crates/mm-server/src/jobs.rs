@@ -33,16 +33,34 @@ pub struct Jobs {
     records: Mutex<HashMap<String, JobRecord>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertOutcome {
+    Inserted,
+    Duplicate,
+    LimitReached,
+}
+
 impl Jobs {
     /// Returns false if `id` is already running or paused; finished/cancelled ids can be reused.
     pub fn insert(&self, request: DownloadRequest) -> bool {
+        self.insert_bounded(request, usize::MAX) == InsertOutcome::Inserted
+    }
+
+    pub fn insert_bounded(&self, request: DownloadRequest, max_active: usize) -> InsertOutcome {
         let Ok(mut records) = self.records.lock() else {
-            return false;
+            return InsertOutcome::LimitReached;
         };
         if let Some(existing) = records.get(&request.id) {
             if existing.state == "running" || existing.state == "paused" {
-                return false;
+                return InsertOutcome::Duplicate;
             }
+        }
+        let active = records
+            .values()
+            .filter(|record| matches!(record.state.as_str(), "running" | "paused"))
+            .count();
+        if active >= max_active {
+            return InsertOutcome::LimitReached;
         }
         records.insert(
             request.id.clone(),
@@ -54,7 +72,7 @@ impl Jobs {
             },
         );
         prune(&mut records);
-        true
+        InsertOutcome::Inserted
     }
 
     pub fn set_state(&self, id: &str, state: &str) {

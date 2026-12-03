@@ -419,3 +419,33 @@ fn weak_tokens_are_detected() {
         assert!(!token_is_weak(strong), "{strong:?} should be accepted");
     }
 }
+
+#[tokio::test]
+async fn proxy_trust_uses_last_forwarded_header() {
+    let mut p = policy();
+    p.max_failures = 2;
+    p.trust_proxy = true;
+    let router = app(guard(Some(TOKEN), p));
+
+    let req1 = Request::builder()
+        .uri("/api/v1/health")
+        .header("x-forwarded-for", "198.51.100.1")
+        .header("x-forwarded-for", "203.0.113.50")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(req1).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let req2 = Request::builder()
+        .uri("/api/v1/health")
+        .header("x-forwarded-for", "198.51.100.2")
+        .header("x-forwarded-for", "203.0.113.50")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(req2).await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}

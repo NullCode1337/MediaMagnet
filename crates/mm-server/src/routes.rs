@@ -18,6 +18,7 @@ use mm_core::{Backend, DownloadRequest, JobCookie, Settings, Tool};
 
 use crate::auth::require_token;
 use crate::files::{self, FILE_CSP};
+use crate::jobs::InsertOutcome;
 use crate::state::AppState;
 
 /// For browser cookies transport
@@ -229,14 +230,6 @@ async fn start_download(
         None => new_id(),
     };
 
-    if state.jobs.active_count() >= MAX_ACTIVE_JOBS {
-        return error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too_many_downloads",
-            format!("{MAX_ACTIVE_JOBS} downloads are already queued; wait for one to finish"),
-        );
-    }
-
     let request = DownloadRequest {
         id: id.clone(),
         url,
@@ -246,12 +239,22 @@ async fn start_download(
         cookies: body.cookies,
         overrides: body.overrides,
     };
-    if !state.jobs.insert(request.clone()) {
-        return error(
-            StatusCode::CONFLICT,
-            "duplicate_download",
-            format!("download {id} is already running or paused"),
-        );
+    match state.jobs.insert_bounded(request.clone(), MAX_ACTIVE_JOBS) {
+        InsertOutcome::Inserted => {}
+        InsertOutcome::Duplicate => {
+            return error(
+                StatusCode::CONFLICT,
+                "duplicate_download",
+                format!("download {id} is already running or paused"),
+            );
+        }
+        InsertOutcome::LimitReached => {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_downloads",
+                format!("{MAX_ACTIVE_JOBS} downloads are already queued; wait for one to finish"),
+            );
+        }
     }
 
     let engine = state.engine.clone();
@@ -417,6 +420,7 @@ async fn output_archive(
         .unwrap_or(0);
     let zip_name = format!(".mm-archive-{id}-{stamp}.zip");
     let zip_path = state.download_root.join(&zip_name);
+    let cleanup_zip = zip_path.clone();
     let root = state.download_root.clone();
     let files = job.files.clone();
 
@@ -425,7 +429,7 @@ async fn output_archive(
         let file = std::fs::File::create(&zip_path).map_err(|e| e.to_string())?;
         let mut zip = zip::ZipWriter::new(file);
         let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
+            .compression_method(zip::CompressionMethod::Stored);
 
         for relative in files {
             let name = relative.replace('\\', "/");
@@ -442,11 +446,22 @@ async fn output_archive(
             let Ok(mut input) = std::fs::File::open(&path) else {
                 continue;
             };
-            zip.start_file(name, options).map_err(|e| e.to_string())?;
-            std::io::copy(&mut input, &mut zip).map_err(|e| e.to_string())?;
+            if let Err(e) = zip.start_file(name, options) {
+                drop(zip);
+                let _ = std::fs::remove_file(&zip_path);
+                return Err(e.to_string());
+            }
+            if let Err(e) = std::io::copy(&mut input, &mut zip) {
+                drop(zip);
+                let _ = std::fs::remove_file(&zip_path);
+                return Err(e.to_string());
+            }
         }
 
-        zip.finish().map_err(|e| e.to_string())?;
+        if let Err(e) = zip.finish() {
+            let _ = std::fs::remove_file(&zip_path);
+            return Err(e.to_string());
+        }
         Ok(())
     })
     .await;
@@ -475,11 +490,14 @@ async fn output_archive(
             response
         }
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, "archive_failed", e),
-        Err(e) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "archive_failed",
-            e.to_string(),
-        ),
+        Err(e) => {
+            let _ = std::fs::remove_file(&cleanup_zip);
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "archive_failed",
+                e.to_string(),
+            )
+        }
     }
 }
 

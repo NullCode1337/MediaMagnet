@@ -18,7 +18,7 @@ pub mod testing {
     };
     pub use crate::events::to_transport_event;
     pub use crate::files::{encode_path, is_active_content, serve, DeleteAfter, Disposition};
-    pub use crate::jobs::{JobSummary, Jobs, RETAINED_JOBS};
+    pub use crate::jobs::{InsertOutcome, JobSummary, Jobs, RETAINED_JOBS};
     pub use crate::retention::{FileIdentity, Retention};
     pub use crate::routes::{archive_file_name, file_route, valid_job_id};
 }
@@ -277,7 +277,12 @@ async fn serve(config: Config) -> Result<(), String> {
     let job_state = state.clone();
     let mut event_rx = state.events.subscribe();
     tokio::spawn(async move {
-        while let Ok(value) = event_rx.recv().await {
+        loop {
+            let value = match event_rx.recv().await {
+                Ok(value) => value,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
             let Some(id) = value.get("id").and_then(serde_json::Value::as_str) else {
                 continue;
             };

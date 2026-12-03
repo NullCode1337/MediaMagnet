@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use mm_core::DownloadRequest;
-use mm_server::testing::{Jobs, RETAINED_JOBS};
+use mm_server::testing::{InsertOutcome, Jobs, RETAINED_JOBS};
 
 fn request(id: &str) -> DownloadRequest {
     DownloadRequest {
@@ -103,4 +103,19 @@ fn active_count_tracks_queued_and_paused_jobs() {
     assert_eq!(jobs.active_count(), 1);
     jobs.set_state("b", "cancelled");
     assert_eq!(jobs.active_count(), 0);
+}
+
+#[test]
+fn bounded_insert_enforces_active_limit_atomically() {
+    let jobs = Jobs::default();
+    assert_eq!(jobs.insert_bounded(request("a"), 2), InsertOutcome::Inserted);
+    assert_eq!(jobs.insert_bounded(request("a"), 2), InsertOutcome::Duplicate);
+    assert_eq!(jobs.insert_bounded(request("b"), 2), InsertOutcome::Inserted);
+    assert_eq!(
+        jobs.insert_bounded(request("c"), 2),
+        InsertOutcome::LimitReached
+    );
+
+    jobs.set_state("a", "finished");
+    assert_eq!(jobs.insert_bounded(request("c"), 2), InsertOutcome::Inserted);
 }

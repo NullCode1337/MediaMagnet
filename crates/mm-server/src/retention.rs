@@ -145,7 +145,7 @@ impl Retention {
         let attempts = if identity.is_some() { 10 } else { 1 };
         if remove_file(&path, attempts).await {
             self.release(id, relative);
-            prune_empty_parents_sync(&self.root, &path);
+            prune_empty_parents(&self.root, &path).await;
         }
     }
 
@@ -194,6 +194,16 @@ async fn remove_file(path: &Path, attempts: u32) -> bool {
         }
     }
     false
+}
+
+async fn prune_empty_parents(root: &Path, path: &Path) {
+    let mut dir = path.parent();
+    while let Some(cur) = dir {
+        if cur == root || !cur.starts_with(root) || tokio::fs::remove_dir(cur).await.is_err() {
+            break;
+        }
+        dir = cur.parent();
+    }
 }
 
 fn prune_empty_parents_sync(root: &Path, path: &Path) {
