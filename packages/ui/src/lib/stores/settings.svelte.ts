@@ -324,18 +324,20 @@ class Settings {
     }
   }
 
-  async exportToClipboard() {
+  async exportToClipboard(): Promise<boolean> {
     if (!this.config) {
       toast.error("Settings not loaded yet");
-      return;
+      return false;
     }
     try {
       await transport.writeClipboard(
         JSON.stringify($state.snapshot(this.config), null, 2),
       );
       toast.success("Settings copied to clipboard!");
+      return true;
     } catch (err) {
       toast.error("Failed to copy: " + err);
+      return false;
     }
   }
 

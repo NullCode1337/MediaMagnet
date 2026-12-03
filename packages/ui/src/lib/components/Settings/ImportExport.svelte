@@ -21,13 +21,17 @@
 
   let lines = $derived(rawJsonString.split("\n"));
   let copied = $state(false);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
   let importOpen = $state(false);
   let importText = $state("");
 
+  $effect(() => () => clearTimeout(copiedTimer));
+
   async function handleCopy() {
-    await settings.exportToClipboard();
+    if (!(await settings.exportToClipboard())) return;
     copied = true;
-    setTimeout(() => (copied = false), 2000);
+    clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => (copied = false), 2000);
   }
 
   async function handleImportJson() {
@@ -153,8 +157,8 @@
     <Dialog.Header>
       <Dialog.Title>Import settings</Dialog.Title>
       <Dialog.Description>
-        Clipboard access is unavailable here (it needs HTTPS). Paste your
-        settings JSON below instead.
+        Clipboard access is unavailable here. Paste your settings JSON below
+        instead.
       </Dialog.Description>
     </Dialog.Header>
 

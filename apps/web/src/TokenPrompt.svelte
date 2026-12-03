@@ -41,7 +41,7 @@
 
 <svelte:window
   onkeydown={(event) => {
-    if (event.key === "Escape") ondone(null);
+    if (event.key === "Escape" && !checking) ondone(null);
   }}
 />
 

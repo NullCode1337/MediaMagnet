@@ -54,6 +54,9 @@
   let progressOpen = $state(false);
 
   let hasActive = $derived(tasks.some((t) => t.isDownloading));
+  let hasCancellable = $derived(
+    tasks.some((t) => t.isDownloading || t.isPaused),
+  );
 
   function showDownloads(focus = false) {
     view = "downloads";
@@ -181,7 +184,7 @@
       </div>
     </main>
 
-    <div class="absolute top-6 right-6 z-90">
+    <div class="absolute top-6 right-6 z-40">
       <button
         type="button"
         onclick={() => (progressOpen = !progressOpen)}
@@ -344,7 +347,7 @@
             {/each}
           </div>
 
-          {#if hasActive}
+          {#if hasCancellable}
             <div class="flex justify-end px-4 pb-4">
               <button
                 type="button"
