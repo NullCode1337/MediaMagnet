@@ -301,12 +301,12 @@
 
   async function pauseDownload(id: string) {
     try {
+      await transport.pause(id);
       updateTask(id, {
         isPaused: true,
         isDownloading: false,
         status: "Paused",
       });
-      await transport.pause(id);
     } catch (err) {
       await transport.notify("Failed to pause: " + err);
     }
@@ -557,10 +557,11 @@
 
   $effect(() => {
     const targetTheme = mode.current;
-
     if (!targetTheme) return;
-
-    void settings.update({ dark_mode: targetTheme === "dark" });
+    const dark = targetTheme === "dark";
+    if (settings.config && settings.config.dark_mode !== dark) {
+      void settings.update({ dark_mode: dark });
+    }
   });
 </script>
 

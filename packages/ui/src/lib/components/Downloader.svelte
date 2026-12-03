@@ -58,7 +58,7 @@
   }
 
   function removeEntry(index: number) {
-    if (dialogOpen && selectedItem?.url === history[index]?.url) {
+    if (dialogOpen && selectedItem === history[index]) {
       closeDialog();
     }
     history = history.filter((_, i) => i !== index);
@@ -195,7 +195,7 @@
               <FolderOpen size={13} />
             {/if}
           </Button>
-        {:else if transport.saveJobFiles && item.id && (item.files?.length ?? 0) > 0 && !downloadedJobs.includes(item.id)}
+        {:else if transport.saveJobFiles && item.id && (item.files?.length ?? 0) > 0 && !transport.isJobSaved?.(item.id) && !downloadedJobs.includes(item.id)}
           <Button
             variant="ghost"
             size="icon"
@@ -298,7 +298,7 @@
       </div>
     {:else}
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-2 w-full">
-        {#each history as item, index (index)}
+        {#each history as item, index (item)}
           {@render historyCard(item, index)}
         {/each}
       </div>
@@ -378,7 +378,7 @@
                   >
                     <FolderOpen size={13} />
                   </Button>
-                {:else if transport.saveJobFiles && selectedItem?.id && !downloadedFiles.includes(`${selectedItem.id}:${file}`)}
+                {:else if transport.saveJobFiles && selectedItem?.id && !transport.isJobSaved?.(selectedItem.id) && !downloadedFiles.includes(`${selectedItem.id}:${file}`)}
                   <Button
                     variant="ghost"
                     size="icon"
@@ -432,7 +432,7 @@
           <FolderOpen size={14} />
           {selectedFiles.length === 1 ? "Open File" : "Open Folder"}
         </Button>
-      {:else if !selectedFailed && selectedFiles.length > 0 && transport.saveJobFiles && selectedItem?.id && !downloadedJobs.includes(selectedItem.id)}
+      {:else if !selectedFailed && selectedFiles.length > 0 && transport.saveJobFiles && selectedItem?.id && !transport.isJobSaved?.(selectedItem.id) && !downloadedJobs.includes(selectedItem.id)}
         <Button
           class="gap-2 rounded-xl cursor-pointer"
           onclick={() => {

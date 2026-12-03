@@ -96,6 +96,7 @@ export interface Transport extends Environment {
   cancel(id: string, url: string): Promise<void>;
   cancelAll(): Promise<void>;
   saveJobFiles?(id: string, files: string[]): Promise<void>;
+  isJobSaved?(id: string): boolean;
   /** Jobs the host still tracks, so a reloaded browser can rebuild its list. */
   listJobs?(): Promise<ActiveJob[]>;
   /** URLs kept from downloads that failed before the last desktop restart. */

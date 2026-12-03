@@ -1,5 +1,5 @@
 import { toast } from "svelte-sonner";
-import { setMode } from "mode-watcher";
+import { setMode, userPrefersMode } from "mode-watcher";
 
 import {
   DEFAULT_CONFIG,
@@ -40,7 +40,9 @@ function syncModeToAccent(
 ) {
   if (config?.accent_kind === "black") setMode("dark");
   else if (config?.accent_kind === "white") setMode("light");
-  else if (config) setMode(config.dark_mode ? "dark" : "light");
+  else if (config && userPrefersMode.current !== "system") {
+    setMode(config.dark_mode ? "dark" : "light");
+  }
 }
 
 type SaveState = "idle" | "saving" | "saved" | "error";

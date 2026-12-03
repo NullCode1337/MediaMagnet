@@ -118,6 +118,7 @@ export function createHttpTransport(
   let token = readStoredToken();
   /** Jobs this browser started, so only it saves their finished files. */
   const requestedJobs = new Set<string>();
+  const autoSavedJobs = new Set<string>();
 
   /** A token is only accepted if the server agrees it is valid. */
   async function tokenIsValid(candidate: string): Promise<boolean> {
@@ -320,6 +321,7 @@ export function createHttpTransport(
       saveJobArchive(id, archiveName(id, paths));
       return;
     }
+    if (paths.length === 1) autoSavedJobs.add(id);
     paths.forEach((p, i) => {
       window.setTimeout(() => saveJobFile(id, p), i * 400);
     });
@@ -404,6 +406,7 @@ export function createHttpTransport(
       if (files.length > 1) saveJobArchive(id, archiveName(id, files));
       else await saveJobFile(id, files[0]);
     },
+    isJobSaved: (id) => autoSavedJobs.has(id),
 
     settings: async () => storedConfig() ?? DEFAULT_CONFIG,
     updateSettings: async (config) => {
