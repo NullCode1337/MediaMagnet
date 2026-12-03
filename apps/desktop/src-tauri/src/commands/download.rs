@@ -65,28 +65,40 @@ pub async fn cancel_all_downloads(app: State<'_, App>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn pending_failed_downloads(app: State<'_, App>) -> Vec<String> {
-    app.engine.pending_failed_downloads()
-}
-
-#[tauri::command]
-pub fn clear_failed_downloads(app: State<'_, App>) -> Result<(), String> {
-    app.engine
-        .clear_failed_downloads()
+pub async fn pending_failed_downloads(app: State<'_, App>) -> Result<Vec<String>, String> {
+    let engine = app.engine.clone();
+    tokio::task::spawn_blocking(move || engine.pending_failed_downloads())
+        .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn pending_downloads(app: State<'_, App>) -> Vec<mm_core::pending::PendingDownload> {
-    app.engine.pending_downloads()
+pub async fn clear_failed_downloads(app: State<'_, App>) -> Result<(), String> {
+    let engine = app.engine.clone();
+    tokio::task::spawn_blocking(move || engine.clear_failed_downloads())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn save_pending_downloads(
+pub async fn pending_downloads(
+    app: State<'_, App>,
+) -> Result<Vec<mm_core::pending::PendingDownload>, String> {
+    let engine = app.engine.clone();
+    tokio::task::spawn_blocking(move || engine.pending_downloads())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn save_pending_downloads(
     app: State<'_, App>,
     jobs: Vec<mm_core::pending::PendingDownload>,
 ) -> Result<(), String> {
-    app.engine
-        .save_pending_downloads(&jobs)
+    let engine = app.engine.clone();
+    tokio::task::spawn_blocking(move || engine.save_pending_downloads(&jobs))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }

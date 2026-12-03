@@ -123,12 +123,18 @@ struct JobSpec {
 }
 
 struct ActiveDownload {
-    child: tokio::process::Child,
+    stop_tx: tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>,
     backend: Backend,
     base: PathBuf,
     url: String,
     spec: JobSpec,
     files: Arc<Mutex<Vec<String>>>,
+}
+
+struct CachedSettings {
+    modified: Option<SystemTime>,
+    len: Option<u64>,
+    settings: Settings,
 }
 
 /// Detached means pause/cancel removed the job while it ran.
@@ -170,6 +176,7 @@ pub struct Engine {
     app_data_dir: PathBuf,
     policy: Policy,
     sink: SharedEventSink,
+    settings_cache: Mutex<Option<CachedSettings>>,
     downloads: Mutex<HashMap<String, ActiveDownload>>,
     retained: Mutex<HashMap<String, RetainedJob>>,
     live: Mutex<HashMap<String, u64>>,
@@ -194,6 +201,7 @@ impl Engine {
             app_data_dir,
             policy,
             sink,
+            settings_cache: Mutex::new(None),
             downloads: Mutex::new(HashMap::new()),
             retained: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
@@ -210,11 +218,36 @@ impl Engine {
     }
 
     pub fn settings(&self) -> Settings {
-        Settings::load_from(&self.config_dir)
+        let (modified, len) = settings_stamp(&self.config_dir);
+        if let Ok(cache) = self.settings_cache.lock() {
+            if let Some(cached) = cache.as_ref() {
+                if cached.modified == modified && cached.len == len {
+                    return cached.settings.clone();
+                }
+            }
+        }
+        let loaded = Settings::load_from(&self.config_dir);
+        if let Ok(mut cache) = self.settings_cache.lock() {
+            *cache = Some(CachedSettings {
+                modified,
+                len,
+                settings: loaded.clone(),
+            });
+        }
+        loaded
     }
 
     pub fn save_settings(&self, settings: &Settings) -> Result<()> {
-        settings.save_to(&self.config_dir).map_err(Error::Msg)
+        settings.save_to(&self.config_dir).map_err(Error::Msg)?;
+        let (modified, len) = settings_stamp(&self.config_dir);
+        if let Ok(mut cache) = self.settings_cache.lock() {
+            *cache = Some(CachedSettings {
+                modified,
+                len,
+                settings: settings.clone(),
+            });
+        }
+        Ok(())
     }
 
     pub fn cookies_dir(&self) -> PathBuf {
@@ -894,16 +927,20 @@ impl Engine {
         let stdout = child.stdout.take().ok_or("missing stdout")?;
         let stderr = child.stderr.take().ok_or("missing stderr")?;
 
-        let mut stale: Option<tokio::process::Child> = None;
+        let (stop_tx, mut stop_rx) =
+            tokio::sync::oneshot::channel::<tokio::sync::oneshot::Sender<()>>();
+        let abort = Arc::new(tokio::sync::Notify::new());
+
+        let mut stale = false;
         {
             let mut g = self.downloads.lock().map_err(|_| Error::Lock)?;
             if self.is_cancelled(&id) {
-                stale = Some(child);
+                stale = true;
             } else {
                 g.insert(
                     id.clone(),
                     ActiveDownload {
-                        child,
+                        stop_tx,
                         backend,
                         base: base.to_path_buf(),
                         url: link.to_string(),
@@ -913,9 +950,9 @@ impl Engine {
                 );
             }
         }
-        if let Some(mut c) = stale {
-            let _ = c.kill().await;
-            let _ = c.wait().await;
+        if stale {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
             return Ok(Outcome::Detached);
         }
 
@@ -940,33 +977,43 @@ impl Engine {
             backend,
             id.clone(),
             name_err.clone(),
+            abort.clone(),
         );
 
         let mut status: Option<std::process::ExitStatus> = None;
         let mut wait_err: Option<std::io::Error> = None;
         let mut detached = false;
+        let mut abort_killed = false;
 
         loop {
-            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-            let mut g = self.downloads.lock().map_err(|_| Error::Lock)?;
-            if !g.contains_key(&id) {
-                detached = true;
-                break;
-            }
-            match g.get_mut(&id).unwrap().child.try_wait() {
-                Ok(Some(s)) => {
-                    status = Some(s);
-                    g.remove(&id);
-                    break;
-                }
-                Err(e) => {
-                    wait_err = Some(e);
-                    if let Some(mut e) = g.remove(&id) {
-                        let _ = e.child.start_kill();
+            tokio::select! {
+                res = child.wait() => {
+                    match res {
+                        Ok(s) => status = Some(s),
+                        Err(e) => wait_err = Some(e),
+                    }
+                    let mut g = self.downloads.lock().map_err(|_| Error::Lock)?;
+                    if g.remove(&id).is_none() {
+                        detached = true;
+                        if let Ok(ack) = stop_rx.try_recv() {
+                            let _ = ack.send(());
+                        }
                     }
                     break;
                 }
-                Ok(None) => {}
+                msg = &mut stop_rx => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    if let Ok(ack) = msg {
+                        let _ = ack.send(());
+                    }
+                    detached = true;
+                    break;
+                }
+                _ = abort.notified(), if !abort_killed => {
+                    abort_killed = true;
+                    let _ = child.start_kill();
+                }
             }
         }
 
@@ -1107,14 +1154,14 @@ impl Engine {
     }
 
     fn spawn_err(
-        self: &Arc<Self>,
+        &self,
         mut rdr: tokio::io::Lines<BufReader<tokio::process::ChildStderr>>,
         backend: Backend,
         id: String,
         name_err: Arc<Mutex<Option<String>>>,
+        abort: Arc<tokio::sync::Notify>,
     ) -> tokio::task::JoinHandle<String> {
         let sink = self.sink.clone();
-        let eng = self.clone();
         tokio::spawn(async move {
             let mut err = String::new();
             let mut ch_err = false;
@@ -1137,11 +1184,7 @@ impl Engine {
                     }
                     // Long directories fail every remaining file, so stop early.
                     if long_dir(&line) {
-                        if let Ok(mut g) = eng.downloads.lock() {
-                            if let Some(e) = g.get_mut(&id) {
-                                let _ = e.child.start_kill();
-                            }
-                        }
+                        abort.notify_one();
                     }
                 }
                 if lc.contains("[error") || lc.contains("error:") {
@@ -1322,22 +1365,12 @@ impl Engine {
     }
 
     pub async fn pause(&self, id: &str) -> Result<()> {
-        let Some(mut entry) = self.downloads.lock().map_err(|_| Error::Lock)?.remove(id) else {
+        let Some(entry) = self.downloads.lock().map_err(|_| Error::Lock)?.remove(id) else {
             return Err(Error::Msg(format!("No active download with id: {id}")));
         };
-        entry.child.kill().await.map_err(|e| Error::Msg(format!("Kill failed: {e}")))?;
-        entry.child.wait().await.map_err(|e| Error::Msg(format!("Wait failed: {e}")))?;
+        let retained = stop_active(entry).await;
         if let Ok(mut g) = self.retained.lock() {
-            g.insert(
-                id.to_string(),
-                RetainedJob {
-                    backend: entry.backend,
-                    base: entry.base,
-                    url: entry.url,
-                    spec: entry.spec,
-                    files: entry.files,
-                },
-            );
+            g.insert(id.to_string(), retained);
         }
         self.status(id, "Paused");
         self.emit(CoreEvent::DownloadState {
@@ -1371,10 +1404,9 @@ impl Engine {
         if !emit {
             return Ok(());
         }
-        if let Some(mut e) = entry {
-            let _ = e.child.kill().await;
-            let _ = e.child.wait().await;
-            self.cleanup_job(&e.base, &e.url, e.backend, &e.spec, &e.files).await;
+        if let Some(e) = entry {
+            let j = stop_active(e).await;
+            self.cleanup_job(&j.base, &j.url, j.backend, &j.spec, &j.files).await;
         } else if let Some(j) = retained {
             self.cleanup_job(&j.base, &j.url, j.backend, &j.spec, &j.files).await;
         }
@@ -1409,12 +1441,9 @@ impl Engine {
             (children, paused, pending)
         };
 
-        for (id, mut e) in children {
-            if let Err(err) = e.child.kill().await {
-                eprintln!("[MediaMagnet] Failed to kill {id}: {err}");
-            }
-            let _ = e.child.wait().await;
-            self.cleanup_job(&e.base, &e.url, e.backend, &e.spec, &e.files).await;
+        for (id, e) in children {
+            let j = stop_active(e).await;
+            self.cleanup_job(&j.base, &j.url, j.backend, &j.spec, &j.files).await;
             self.emit_cancelled(&id, "Download cancelled");
         }
         for (id, j) in paused {
@@ -1450,29 +1479,64 @@ fn with_probe(err: String, probe: Option<&str>) -> String {
     }
 }
 
+fn settings_stamp(config_dir: &Path) -> (Option<SystemTime>, Option<u64>) {
+    match std::fs::metadata(config_dir.join("settings.json")) {
+        Ok(m) => (m.modified().ok(), Some(m.len())),
+        Err(_) => (None, None),
+    }
+}
+
+async fn stop_active(entry: ActiveDownload) -> RetainedJob {
+    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+    if entry.stop_tx.send(ack_tx).is_ok() {
+        let _ = ack_rx.await;
+    }
+    RetainedJob {
+        backend: entry.backend,
+        base: entry.base,
+        url: entry.url,
+        spec: entry.spec,
+        files: entry.files,
+    }
+}
+
+#[derive(Deserialize)]
+struct YtDlpProgress<'a> {
+    #[serde(borrow)]
+    status: Option<std::borrow::Cow<'a, str>>,
+    #[serde(rename = "_percent")]
+    percent: Option<f64>,
+    #[serde(borrow, rename = "_percent_str")]
+    percent_str: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow, rename = "_speed_str")]
+    speed_str: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow, rename = "_eta_str")]
+    eta_str: Option<std::borrow::Cow<'a, str>>,
+}
+
 fn handle_ytdlp_line(sink: &SharedEventSink, id: &str, line: String) {
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&line) else {
+    let Ok(progress) = serde_json::from_str::<YtDlpProgress<'_>>(&line) else {
         sink.emit(CoreEvent::DownloadStatus {
             id: id.to_string(),
             value: line,
         });
         return;
     };
-    match json.get("status").and_then(|s| s.as_str()) {
+    match progress.status.as_deref() {
         Some("downloading") => {
-            if let Some(pct) = json.get("_percent").and_then(|p| p.as_f64()) {
+            if let Some(pct) = progress.percent {
                 sink.emit(CoreEvent::DownloadProgress {
                     id: id.to_string(),
                     value: pct,
                 });
                 let mut msg = String::new();
-                if let Some(p) = json.get("_percent_str").and_then(|p| p.as_str()) {
+                if let Some(p) = progress.percent_str.as_deref() {
                     write!(msg, "Downloading: {}", strip_ansi_codes(p)).ok();
                 }
-                if let Some(s) = json.get("_speed_str").and_then(|s| s.as_str()) {
+                if let Some(s) = progress.speed_str.as_deref() {
                     write!(msg, " Speed: {}", strip_ansi_codes(s)).ok();
                 }
-                if let Some(e) = json.get("_eta_str").and_then(|e| e.as_str()) {
+                if let Some(e) = progress.eta_str.as_deref() {
                     write!(msg, " ETA: {}", strip_ansi_codes(e)).ok();
                 }
                 sink.emit(CoreEvent::DownloadStatus {
@@ -1565,6 +1629,9 @@ pub fn contains_separator(template: &str) -> bool {
 }
 
 fn strip_ansi_codes(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('\x1b') {
+        return std::borrow::Cow::Borrowed(s);
+    }
     static RE: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"\x1b\[[0-9;]*m").unwrap());
     RE.replace_all(s, "")

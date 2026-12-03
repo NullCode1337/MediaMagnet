@@ -17,14 +17,14 @@ pub fn settings(
 ) -> Result<Settings, String> {
     match action.as_str() {
         "check" => {
-            let settings = Settings::load_from(&app.config_dir);
+            let settings = app.engine.settings();
             apply(&app, &window, &settings);
             Ok(settings)
         }
         "reset" => {
             let default = Settings::default();
             apply(&app, &window, &default);
-            default.save_to(&app.config_dir)?;
+            app.engine.save_settings(&default).map_err(|e| e.to_string())?;
             Ok(default)
         }
         _ => Err(format!("unknown settings action: {action}")),
@@ -39,6 +39,6 @@ pub fn update_settings(
 ) -> Result<Settings, String> {
     let parsed = Settings::from_value(&settings)?;
     apply(&app, &window, &parsed);
-    parsed.save_to(&app.config_dir)?;
+    app.engine.save_settings(&parsed).map_err(|e| e.to_string())?;
     Ok(parsed)
 }

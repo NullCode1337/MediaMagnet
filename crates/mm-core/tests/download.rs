@@ -225,19 +225,21 @@ fn engine_with_fake_ytdlp(root: &Path, sink: SharedEventSink, probe_sleep_secs: 
     std::fs::write(ytdlp_pkg.join("__init__.py"), "__version__ = '2026.1.1'\n").unwrap();
     std::fs::write(
         ytdlp_pkg.join("__main__.py"),
-        format!(
-            "import sys, time\n\
-             args = sys.argv[1:]\n\
-             if '--version' in args:\n\
-                 print('2026.1.1')\n\
-                 sys.exit(0)\n\
-             if '--no-download' in args:\n\
-                 if '--print' in args and 'title' in args:\n\
-                     time.sleep({probe_sleep_secs})\n\
-                     print('title')\n\
-                 sys.exit(0)\n\
-             time.sleep(30)\n"
-        ),
+        [
+            "import sys, time".to_string(),
+            "args = sys.argv[1:]".to_string(),
+            "if '--version' in args:".to_string(),
+            "    print('2026.1.1')".to_string(),
+            "    sys.exit(0)".to_string(),
+            "if '--no-download' in args:".to_string(),
+            "    if '--print' in args and 'title' in args:".to_string(),
+            format!("        time.sleep({probe_sleep_secs})"),
+            "        print('title')".to_string(),
+            "    sys.exit(0)".to_string(),
+            "time.sleep(30)".to_string(),
+        ]
+        .join("\n")
+            + "\n",
     )
     .unwrap();
 

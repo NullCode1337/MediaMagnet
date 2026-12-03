@@ -102,7 +102,7 @@ fn clear_cookies_on_exit(app_handle: &tauri::AppHandle) {
     let Some(state) = app_handle.try_state::<app::App>() else {
         return;
     };
-    if !mm_core::Settings::load_from(&state.config_dir).clear_cookies_on_exit {
+    if !state.engine.settings().clear_cookies_on_exit {
         return;
     }
     let _ = mm_core::cookies::clear_cookies(&state.engine.cookies_dir());

@@ -12,7 +12,6 @@ use crate::events::TauriEventSink;
 pub struct App {
     pub engine: Arc<Engine>,
     pub runtime: Arc<ToolRuntime>,
-    pub config_dir: PathBuf,
     pub host: DesktopHost,
 }
 
@@ -75,7 +74,6 @@ pub fn init(app: &AppHandle) {
     app.manage(App {
         engine,
         runtime,
-        config_dir,
         host,
     });
 }
@@ -107,8 +105,15 @@ impl Host for DesktopHost {
     }
 
     fn notify(&self, message: &str) -> bool {
-        let config_dir = self.app.path().app_config_dir().unwrap_or_default();
-        if !mm_core::Settings::load_from(&config_dir).native_notifications {
+        let enabled = self
+            .app
+            .try_state::<App>()
+            .map(|state| state.engine.settings().native_notifications)
+            .unwrap_or_else(|| {
+                let config_dir = self.app.path().app_config_dir().unwrap_or_default();
+                mm_core::Settings::load_from(&config_dir).native_notifications
+            });
+        if !enabled {
             return false;
         }
         #[cfg(target_os = "linux")]

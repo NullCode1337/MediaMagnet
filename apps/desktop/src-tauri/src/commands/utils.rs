@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use mm_core::host::{disk_usage, resolve_download_path, Host};
-use mm_core::{Settings, Tool, ToolStatus};
+use mm_core::{Tool, ToolStatus};
 use tauri::ipc::Channel;
 use tauri::State;
 
@@ -9,7 +9,7 @@ use crate::app::App;
 
 #[tauri::command]
 pub fn download_root(app: State<'_, App>) -> Result<String, String> {
-    let settings = Settings::load_from(&app.config_dir);
+    let settings = app.engine.settings();
     Ok(resolve_download_path(&settings, &app.host)
         .to_string_lossy()
         .into_owned())
@@ -51,11 +51,12 @@ pub fn check_download_path(path: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn get_free_space(app: State<'_, App>) -> Result<f64, String> {
-    let settings = Settings::load_from(&app.config_dir);
+    let settings = app.engine.settings();
     let root = resolve_download_path(&settings, &app.host);
 
-    disk_usage(&root)
-        .map(|usage| usage.used_percent)
+    tokio::task::spawn_blocking(move || disk_usage(&root).map(|usage| usage.used_percent))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
