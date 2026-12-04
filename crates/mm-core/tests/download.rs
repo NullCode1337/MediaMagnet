@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use mm_core::download::{
-    contains_separator, is_youtube, long_dir, matching_cookie, mtime_flag, recode_args,
-    site_arg_matches, too_long, url_host_is, with_warnings, ytdlp_challenge, ytdlp_cookie_retry,
-    Backend, JobCookie,
+    contains_separator, extract_urls, is_youtube, long_dir, matching_cookie, mtime_flag,
+    parse_http_url, recode_args, site_arg_matches, too_long, url_host_is, with_warnings,
+    ytdlp_challenge, ytdlp_cookie_retry, Backend, JobCookie,
 };
 use mm_core::events::{CoreEvent, EventSink, SharedEventSink};
 use mm_core::runtime::{RuntimeConfig, ToolRuntime};
@@ -143,9 +143,34 @@ fn job_cookie_matches_the_most_specific_domain() {
 fn site_args_match_host_not_arbitrary_substrings() {
     assert!(site_arg_matches("https://www.YouTube.com/watch?v=1", "WWW.youtube.com"));
     assert!(site_arg_matches("https://vimeo.com/123", "vimeo"));
+    assert!(site_arg_matches("https://m.youtube.com/watch?v=1", "https://www.youtube.com/c/x"));
+    assert!(site_arg_matches("http://127.0.0.1:8080/v.mp4", "127.0.0.1"));
+    assert!(site_arg_matches("http://[::1]:8080/v.mp4", "::1"));
+    assert!(!site_arg_matches("http://127.0.0.1:8080/v.mp4", "1"));
+    assert!(!site_arg_matches("https://example.com/x", "com"));
     assert!(!site_arg_matches("https://example.com/?next=youtube.com", "youtube.com"));
     assert!(!site_arg_matches("https://notyoutube.com/watch?v=1", "youtube.com"));
     assert!(!site_arg_matches("https://example.com/x", ""));
+}
+
+#[test]
+fn validates_urls_and_extracts_with_linkify() {
+    let dom = parse_http_url("  https://sub.example.com/v  ").unwrap();
+    assert_eq!(dom.domain(), Some("sub.example.com"));
+    let ip = parse_http_url("http://127.0.0.1:8080/v").unwrap();
+    assert_eq!(ip.domain(), None);
+    assert_eq!(ip.host_str(), Some("127.0.0.1"));
+
+    assert!(parse_http_url("https://").is_none());
+    assert!(parse_http_url("http://foo bar/x").is_none());
+    assert!(parse_http_url("https://example.com/\nline").is_none());
+    assert!(parse_http_url("ftp://example.com/a").is_none());
+
+    let text = "Check https://www.rust-lang.org/ or example.com/v, mail a@b.com, and https://www.rust-lang.org/";
+    assert_eq!(
+        extract_urls(text),
+        vec!["https://www.rust-lang.org/", "https://example.com/v"]
+    );
 }
 
 #[test]

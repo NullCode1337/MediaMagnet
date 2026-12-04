@@ -17,6 +17,7 @@ which = { workspace = true }
 regex = { workspace = true }
 url = { workspace = true }
 sysinfo = "0.38.4"
+linkify = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

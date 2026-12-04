@@ -169,18 +169,11 @@ async fn start_download(
     if url.is_empty() {
         return error(StatusCode::BAD_REQUEST, "invalid_url", "url is required");
     }
-    if !url.to_lowercase().starts_with("http://") && !url.to_lowercase().starts_with("https://") {
+    if url.len() > MAX_URL_LEN || mm_core::parse_http_url(&url).is_none() {
         return error(
             StatusCode::BAD_REQUEST,
             "invalid_url",
-            "url must be http or https",
-        );
-    }
-    if url.len() > MAX_URL_LEN || url.chars().any(char::is_control) {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "invalid_url",
-            format!("url must be at most {MAX_URL_LEN} characters without control characters"),
+            format!("url must be valid http or https and at most {MAX_URL_LEN} characters"),
         );
     }
 
@@ -367,12 +360,11 @@ async fn output_file(
 /// Names the browser download after the source host instead of the internal job id.
 #[doc(hidden)]
 pub fn archive_file_name(url: &str) -> String {
-    let host = url::Url::parse(url)
-        .ok()
-        .and_then(|parsed| {
-            parsed
-                .host_str()
-                .map(|host| host.trim_start_matches("www.").to_string())
+    let host = mm_core::parse_http_url(url)
+        .and_then(|u| {
+            u.domain()
+                .or_else(|| u.host_str())
+                .map(|h| h.trim_start_matches("www.").to_string())
         })
         .unwrap_or_else(|| "download".to_string());
     let safe: String = host

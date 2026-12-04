@@ -39,8 +39,7 @@ pub fn read(path: &Path) -> Vec<PendingDownload> {
             continue;
         };
         let url = job.url.trim();
-        if url.is_empty()
-            || url.contains(['\n', '\r'])
+        if crate::download::parse_http_url(url).is_none()
             || job
                 .overrides
                 .as_ref()
@@ -63,7 +62,7 @@ pub fn write(path: &Path, jobs: &[PendingDownload]) -> Result<()> {
     let mut unique: Vec<PendingDownload> = Vec::new();
     for job in jobs {
         let url = job.url.trim();
-        if url.is_empty() || url.contains(['\n', '\r']) {
+        if crate::download::parse_http_url(url).is_none() {
             continue;
         }
         if job

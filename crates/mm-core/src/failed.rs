@@ -14,7 +14,9 @@ pub fn read(path: &Path) -> Vec<String> {
     let mut urls: Vec<String> = Vec::new();
     for line in contents.lines() {
         let line = line.trim();
-        if line.is_empty() || urls.iter().any(|known| known == line) {
+        if crate::download::parse_http_url(line).is_none()
+            || urls.iter().any(|known| known == line)
+        {
             continue;
         }
         urls.push(line.to_string());
@@ -24,7 +26,7 @@ pub fn read(path: &Path) -> Vec<String> {
 
 pub fn append(path: &Path, url: &str) -> Result<()> {
     let url = url.trim();
-    if url.is_empty() || url.contains(['\n', '\r']) {
+    if crate::download::parse_http_url(url).is_none() {
         return Ok(());
     }
     if read(path).iter().any(|known| known == url) {

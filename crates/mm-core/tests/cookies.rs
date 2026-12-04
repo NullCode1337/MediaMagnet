@@ -36,6 +36,9 @@ fn cookies_never_follow_substrings_of_the_url() {
     assert!(!host_matches("youtube.evil.com", "youtube"));
     assert!(!host_matches("evil.com", "youtube"));
     assert!(!host_matches("google.com.evil.com", "google.com"));
+    assert!(!host_matches("example.com", "com"));
+    assert!(!host_matches("127.0.0.1", "1"));
+    assert!(host_matches("127.0.0.1", "127.0.0.1"));
     assert!(!host_matches("youtube", ""));
     assert!(!host_matches("youtube", "../youtube"));
 }
