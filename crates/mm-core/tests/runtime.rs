@@ -152,3 +152,72 @@ async fn reinstall_streams_output_as_it_arrives() {
     assert_eq!(streamed.trim(), log);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_pip_install_preserves_existing_overlay() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("rollback");
+    let python = dir.join("python");
+    std::fs::write(
+        &python,
+        [
+            "#!/bin/sh",
+            "prev=",
+            "for arg in \"$@\"; do",
+            "  if [ \"$prev\" = \"--target\" ]; then",
+            "    mkdir -p \"$arg/yt_dlp\"",
+            "    touch \"$arg/yt_dlp/broken.py\"",
+            "  fi",
+            "  prev=\"$arg\"",
+            "done",
+            "echo boom >&2",
+            "exit 1",
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let overlay = dir.join("overlay");
+    std::fs::create_dir_all(overlay.join("yt_dlp")).unwrap();
+    std::fs::write(overlay.join("yt_dlp/good.py"), b"ok").unwrap();
+
+    let runtime = ToolRuntime::new(RuntimeConfig {
+        bundled_tools_dir: None,
+        overlay_dir: Some(overlay.clone()),
+        python_path: Some(python),
+    });
+
+    let err = runtime.reinstall_python_deps(&[Tool::YtDlp]).await.unwrap_err();
+    assert!(err.to_string().contains("boom"));
+    assert!(overlay.join("yt_dlp/good.py").is_file());
+    assert!(!overlay.join("yt_dlp/broken.py").exists());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn managed_path_excludes_only_configured_dirs() {
+    let dir = temp_dir("managed-path");
+    let bundled = dir.join("bundle");
+    let overlay = dir.join("overlay");
+    let external = dir.join("mediamagnet-user/bin");
+    std::fs::create_dir_all(&bundled).unwrap();
+    std::fs::create_dir_all(&overlay).unwrap();
+    std::fs::create_dir_all(&external).unwrap();
+
+    let runtime = ToolRuntime::new(RuntimeConfig {
+        bundled_tools_dir: Some(bundled.clone()),
+        overlay_dir: Some(overlay.clone()),
+        python_path: None,
+    });
+    assert!(runtime.is_managed_path(&bundled.join("yt-dlp")));
+    assert!(runtime.is_managed_path(&overlay.join("yt_dlp")));
+    assert!(!runtime.is_managed_path(&external.join("yt-dlp")));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

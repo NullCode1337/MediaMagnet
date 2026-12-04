@@ -403,13 +403,8 @@ impl ToolRuntime {
             let Ok(paths) = which::which_all(name) else {
                 continue;
             };
-            // The app's own bundled binaries must never shadow a real installation here.
-            let filtered = paths.filter(|path| {
-                !path
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .contains("mediamagnet")
-            });
+            // Own bundled or overlay binaries must not count as system installs.
+            let filtered = paths.filter(|path| !self.is_managed_path(path));
             for bin_path in filtered {
                 match Self::probe(&bin_path, dev_name).await {
                     Some(version) => {
@@ -547,14 +542,22 @@ impl ToolRuntime {
             .as_ref()
             .ok_or(ToolError::Install("no overlay directory configured".into()))?;
 
-        std::fs::create_dir_all(overlay).map_err(|e| {
-            ToolError::Install(format!("could not create {}: {e}", overlay.display()))
+        let parent = overlay.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|e| {
+            ToolError::Install(format!("could not create {}: {e}", parent.display()))
         })?;
+        let name = overlay.file_name().and_then(|n| n.to_str()).unwrap_or("overlay");
+        let stage = parent.join(format!(".{name}.tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&stage);
+        std::fs::create_dir_all(&stage).map_err(|e| {
+            ToolError::Install(format!("could not create {}: {e}", stage.display()))
+        })?;
+        let _guard = TempDirGuard(stage.clone());
 
         let mut cmd = Command::new(python);
         hide_console(&mut cmd);
         cmd.args(["-m", "pip", "install", "--target"])
-            .arg(overlay)
+            .arg(&stage)
             .arg("--upgrade")
             .args(tools.iter().map(|tool| tool.package()))
             .env("PYTHONUNBUFFERED", "1")
@@ -594,17 +597,21 @@ impl ToolRuntime {
             return Err(ToolError::Install(log));
         }
 
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.clear();
-        }
-
         for tool in tools {
-            if !overlay.join(tool.module()).is_dir() {
+            if !stage.join(tool.module()).is_dir() {
                 return Err(ToolError::Install(format!(
                     "pip finished but {} is missing from the overlay",
                     tool.module()
                 )));
             }
+        }
+
+        commit_stage(&stage, overlay).map_err(|e| {
+            ToolError::Install(format!("could not update {}: {e}", overlay.display()))
+        })?;
+
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.clear();
         }
 
         Ok(log)
@@ -623,6 +630,84 @@ impl ToolRuntime {
         if let Ok(mut cache) = self.cache.lock() {
             cache.clear();
         }
+        Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn is_managed_path(&self, path: &Path) -> bool {
+        let canon = path.canonicalize().ok();
+        let matches_dir = |dir: &Path| {
+            path.starts_with(dir)
+                || canon
+                    .as_ref()
+                    .is_some_and(|p| p.starts_with(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())))
+        };
+        self.config.bundled_tools_dir.as_deref().is_some_and(matches_dir)
+            || self.config.overlay_dir.as_deref().is_some_and(matches_dir)
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn commit_stage(stage: &Path, overlay: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(overlay)?;
+    let bak = overlay.with_file_name(format!(
+        ".{}.bak-{}",
+        overlay.file_name().and_then(|n| n.to_str()).unwrap_or("overlay"),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&bak);
+    let _bak_guard = TempDirGuard(bak.clone());
+
+    let mut moved: Vec<std::ffi::OsString> = Vec::new();
+    for entry in std::fs::read_dir(stage)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let src = entry.path();
+        let dst = overlay.join(&name);
+        if dst.exists() {
+            std::fs::create_dir_all(&bak)?;
+            if let Err(err) = std::fs::rename(&dst, bak.join(&name)) {
+                restore_backup(&bak, overlay, &moved);
+                return Err(err);
+            }
+        }
+        if let Err(err) = std::fs::rename(&src, &dst) {
+            let _ = remove_any(&dst);
+            if bak.join(&name).exists() {
+                let _ = std::fs::rename(bak.join(&name), &dst);
+            }
+            restore_backup(&bak, overlay, &moved);
+            return Err(err);
+        }
+        moved.push(name);
+    }
+    Ok(())
+}
+
+fn restore_backup(bak: &Path, overlay: &Path, moved: &[std::ffi::OsString]) {
+    for name in moved {
+        let dst = overlay.join(name);
+        let _ = remove_any(&dst);
+        let prev = bak.join(name);
+        if prev.exists() {
+            let _ = std::fs::rename(prev, dst);
+        }
+    }
+}
+
+fn remove_any(path: &Path) -> std::io::Result<()> {
+    if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else if path.exists() {
+        std::fs::remove_file(path)
+    } else {
         Ok(())
     }
 }
