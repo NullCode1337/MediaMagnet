@@ -38,13 +38,13 @@ info:
     ## Policy
 
     User-supplied tool arguments (`yt_global_args`, `yt_site_args[].args`,
-    `gdl_*`, `spotdl_*`) are passed to the backend. With
-    `MM_ALLOW_CUSTOM_ARGS=filtered` they go through a per-tool deny-list;
-    with `off`, a job carrying them fails with a `Configuration Error` and the
-    settings remain stored. Output
-    templates containing a path separator always fall back to the default.
-    The default server configuration therefore accepts settings from
-    untrusted clients without turning them into arbitrary command lines.
+    `gdl_*`, `spotdl_*`) go through a per-tool deny-list by default
+    (`MM_ALLOW_CUSTOM_ARGS=filtered`). With `MM_ALLOW_CUSTOM_ARGS=off`, a job
+    carrying them fails with a `Configuration Error` while settings remain
+    stored; with `unrestricted` (or `1`), arguments pass straight through.
+    Output templates containing a path separator always fall back to the
+    default. The default configuration therefore accepts settings from untrusted
+    clients without turning them into arbitrary command lines.
 
     ## Events
 
@@ -125,6 +125,14 @@ paths:
           description: |
             `duplicate_download`: the id belongs to a job that is still running
             or paused. Finished and cancelled ids may be reused.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: |
+            `too_many_downloads`: the active-job limit (`100`) is reached; wait
+            for a running download to finish or be cancelled.
           content:
             application/json:
               schema:
@@ -352,6 +360,49 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /downloads/{id}/archive:
+    get:
+      operationId: downloadJobArchive
+      tags: [downloads]
+      summary: Stream a finished multi-file job as one ZIP archive
+      description: |
+        Streams all files recorded by the job directly as a ZIP archive without
+        modifying the files on disk.
+      parameters:
+        - $ref: '#/components/parameters/DownloadId'
+        - name: token
+          in: query
+          required: false
+          description: Bearer token for download navigations that cannot set headers.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Streamed ZIP archive (`application/zip`).
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+          content:
+            application/zip:
+              schema:
+                type: string
+                format: binary
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No such download (`no_such_download`) or no output files (`no_output_file`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Archive streaming failed (`archive_failed`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
   /settings:
     get:
       operationId: getSettings
@@ -360,7 +411,8 @@ paths:
       description: |
         Desktop-only fields (`always_on_top`, `custom_titlebar`,
         `custom_titlebar_type`, `native_notifications`,
-        `clear_cookies_on_exit`, `download_path`) are never included.
+        `clear_cookies_on_exit`, `download_path`, `auto_update_backends`,
+        `resume_failed_downloads`) are never included.
       responses:
         '200':
           description: Current server settings.
@@ -687,16 +739,20 @@ paths:
       summary: Reinstall the Python tools
       description: |
         Installs the latest yt-dlp, gallery-dl and spotdl into the server's
-        writable overlay and returns the installer's console output. Requires
-        a bundled or `MM_PYTHON` interpreter; images that preinstall the tools
-        (the Docker image) return an error here.
+        writable overlay and returns the installer's console output. Send
+        `Accept: application/x-ndjson` to stream progress lines as NDJSON.
+        Requires a bundled or `MM_PYTHON` interpreter; images that preinstall
+        the tools (the Docker image) return an error here.
       responses:
         '200':
-          description: The tools now in the overlay.
+          description: The tools now in the overlay (JSON) or NDJSON progress stream.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ToolUpdate'
+            application/x-ndjson:
+              schema:
+                type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
         '500':

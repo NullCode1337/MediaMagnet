@@ -644,7 +644,7 @@ All configuration is through environment variables.
 | `MM_AUTH_WINDOW_SECS` | `300` | Window over which failures are counted. |
 | `MM_AUTH_LOCKOUT_SECS` | `300` | Lockout length after too many failures. |
 | `MM_TRUST_PROXY` | unset | Key throttling on the last `X-Forwarded-For` hop. Only set behind a proxy that appends the client address. |
-| `MM_ALLOW_CUSTOM_ARGS` | on (unrestricted) | User-supplied backend arguments are passed straight to the tool. `filtered` applies the deny-list, `off` refuses them. |
+| `MM_ALLOW_CUSTOM_ARGS` | filtered | User-supplied backend arguments are checked against the per-tool deny-list. `off` refuses them; `unrestricted` (or `1`) passes them straight through. |
 | `MM_PYTHON` | unset | Interpreter used for the system tool mode. |
 | `MM_BINARIES_DIR` | `binaries/` beside the executable, if present | Directory with a bundled `python/`, `deno`, `ffmpeg` and `ffprobe`. Set by hand only if they live elsewhere. |
 

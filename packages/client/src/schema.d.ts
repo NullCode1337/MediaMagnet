@@ -137,6 +137,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/downloads/{id}/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Stream a finished multi-file job as one ZIP archive
+         * @description Streams all files recorded by the job directly as a ZIP archive without
+         *     modifying the files on disk.
+         */
+        get: operations["downloadJobArchive"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/settings": {
         parameters: {
             query?: never;
@@ -148,7 +169,8 @@ export interface paths {
          * Read server settings
          * @description Desktop-only fields (`always_on_top`, `custom_titlebar`,
          *     `custom_titlebar_type`, `native_notifications`,
-         *     `clear_cookies_on_exit`, `download_path`) are never included.
+         *     `clear_cookies_on_exit`, `download_path`, `auto_update_backends`,
+         *     `resume_failed_downloads`) are never included.
          */
         get: operations["getSettings"];
         /**
@@ -352,9 +374,10 @@ export interface paths {
         /**
          * Reinstall the Python tools
          * @description Installs the latest yt-dlp, gallery-dl and spotdl into the server's
-         *     writable overlay and returns the installer's console output. Requires
-         *     a bundled or `MM_PYTHON` interpreter; images that preinstall the tools
-         *     (the Docker image) return an error here.
+         *     writable overlay and returns the installer's console output. Send
+         *     `Accept: application/x-ndjson` to stream progress lines as NDJSON.
+         *     Requires a bundled or `MM_PYTHON` interpreter; images that preinstall
+         *     the tools (the Docker image) return an error here.
          */
         post: operations["updateTools"];
         delete?: never;
@@ -822,6 +845,18 @@ export interface operations {
                 };
             };
             /**
+             * @description `too_many_downloads`: the active-job limit (`100`) is reached; wait
+             *     for a running download to finish or be cancelled.
+             */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /**
              * @description `backend_unavailable`: the forced `backend` is not installed on the
              *     server.
              */
@@ -1068,6 +1103,52 @@ export interface operations {
             };
             /** @description The range is unsatisfiable (`bad_range`). */
             416: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    downloadJobArchive: {
+        parameters: {
+            query?: {
+                /** @description Bearer token for download navigations that cannot set headers. */
+                token?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Job id chosen by the client when the download was created. */
+                id: components["parameters"]["DownloadId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Streamed ZIP archive (`application/zip`). */
+            200: {
+                headers: {
+                    "Content-Disposition"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/zip": string;
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            /** @description No such download (`no_such_download`) or no output files (`no_output_file`). */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Archive streaming failed (`archive_failed`). */
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1459,13 +1540,14 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The tools now in the overlay. */
+            /** @description The tools now in the overlay (JSON) or NDJSON progress stream. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["ToolUpdate"];
+                    "application/x-ndjson": string;
                 };
             };
             401: components["responses"]["Unauthorized"];

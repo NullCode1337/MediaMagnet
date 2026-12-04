@@ -35,7 +35,7 @@ Pre-built standalone archives are attached to `server-v*` releases. Locally,
 | `MM_AUTH_WINDOW_SECS` | `300` | Window over which failures are counted. |
 | `MM_AUTH_LOCKOUT_SECS` | `300` | How long an address is locked out after too many failures. |
 | `MM_TRUST_PROXY` | unset | Key throttling on the last `X-Forwarded-For` hop. Only set behind a proxy that appends the client address. |
-| `MM_ALLOW_CUSTOM_ARGS` | off | Allows user-supplied tool arguments; see [Policy](#policy). |
+| `MM_ALLOW_CUSTOM_ARGS` | `filtered` | Filters user-supplied tool arguments (`off`, `filtered`, `unrestricted`); see [Policy](#policy). |
 | `MM_PYTHON` | unset | Interpreter for the system tool mode (used with the overlay). |
 | `MM_BINARIES_DIR` | `binaries/` beside the executable, if present | Directory holding bundled `python/`, `deno`, `ffmpeg` and `ffprobe`. Without it the server uses tools on `PATH` or `MM_PYTHON`. |
 
@@ -289,25 +289,25 @@ curl -s -X PUT http://localhost:8080/api/v1/settings \
 
 ### Policy
 
-By default the server accepts user-supplied tool arguments
-(`yt_global_args`, `yt_site_args[].args`, `gdl_*`, `spotdl_*`) and passes them
-straight to the backend, exactly like the desktop app. An output template
-containing a path separator is still replaced with the default template.
-
-`MM_ALLOW_CUSTOM_ARGS=filtered` checks the arguments against a per-tool
-deny-list instead, matched by option family so `--exec` also covers
+By default (`MM_ALLOW_CUSTOM_ARGS=filtered`) the server checks user-supplied
+tool arguments (`yt_global_args`, `yt_site_args[].args`, `gdl_*`, `spotdl_*`)
+against a per-tool deny-list, matched by option family so `--exec` also covers
 `--exec-before-download` and `--output` covers `--output-na-placeholder`. The
 list blocks output paths, config loading, arbitrary executables
 (`--ffmpeg-location`, `--downloader`, spotdl's `--ffmpeg`) and command
-execution (`--exec`, gallery-dl's filter expressions).
+execution (`--exec`, gallery-dl's filter expressions). An output template
+containing a path separator is also replaced with the default template.
+
+`MM_ALLOW_CUSTOM_ARGS=unrestricted` (or `1`) passes all arguments straight to
+the backend, matching the desktop app.
 
 `MM_ALLOW_CUSTOM_ARGS=off` refuses arguments entirely: a job carrying non-empty
 arguments for its backend fails with a `Configuration Error`, while the values
 stay stored and are returned by the settings endpoints.
 
 Because unrestricted arguments include options that run commands, keep the
-server loopback-only or behind a token (and a TLS proxy) when other people can
-reach it.
+server loopback-only or behind a token (and a TLS proxy) before setting
+`MM_ALLOW_CUSTOM_ARGS=unrestricted`.
 
 The failure is asynchronous: `POST /downloads` still returns `202`, and the
 `download-error` event carries the message.
