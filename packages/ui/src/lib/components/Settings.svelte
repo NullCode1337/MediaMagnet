@@ -28,7 +28,27 @@
   let mainEl = $state<HTMLElement | null>(null);
   let navTick = $state(0);
 
-  const isMobile = $derived(uiState.innerWidth < 640);
+  let isMobile = $state(false);
+  let layoutReady = false;
+
+  $effect(() => {
+    const w = uiState.innerWidth;
+    if (w < 250) return;
+    const next = w < 640;
+    if (next === isMobile && layoutReady) return;
+
+    const apply = () => {
+      if (next) menuOpen = false;
+      isMobile = next;
+      layoutReady = true;
+    };
+    if (!layoutReady) {
+      apply();
+      return;
+    }
+    const t = setTimeout(apply, 150);
+    return () => clearTimeout(t);
+  });
 
   $effect(() => {
     if (!isMobile) return;
@@ -360,7 +380,10 @@
 
     <Dialog.Content
       onInteractOutside={(e) => {
-        if (isFullscreen) e.preventDefault();
+        const target = e.target as Element | null;
+        if (isFullscreen || target?.closest?.("[data-titlebar]")) {
+          e.preventDefault();
+        }
       }}
       showCloseButton={false}
       class="p-0 flex flex-col overflow-hidden shadow-[0_28px_90px_-30px_rgb(0_0_0/0.6)] transition-all max-sm:z-60

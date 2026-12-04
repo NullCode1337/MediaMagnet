@@ -11,7 +11,7 @@
   import { uiState } from "$lib/stores/store.svelte";
   import { settings } from "$lib/stores/settings.svelte";
   import { transport } from "$lib/stores/transport.svelte";
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import logo from "$lib/assets/favicon.png";
 
   let { currentPlatform = "windows" }: { currentPlatform?: string } = $props();
@@ -22,24 +22,107 @@
     barType === "mac" || (barType === "system" && currentPlatform === "macos"),
   );
 
-  async function syncWindowState() {
-    uiState.isMaximized = await appWindow.isMaximized();
-  }
+  let syncSeq = 0;
+  let busy = false;
+  let pendingRestore = false;
 
-  async function headless() {
-    if (!uiState.headless) {
-      if (uiState.isMaximized) await appWindow.unmaximize();
-      await appWindow.setAlwaysOnTop(true);
-      await appWindow.setSize(200, 200);
-    } else {
+  async function syncWindowState() {
+    const seq = ++syncSeq;
+    const max = await appWindow.isMaximized();
+    if (seq !== syncSeq) return;
+    uiState.isMaximized = max;
+    if (busy) return;
+
+    if (max && uiState.headlessMode) {
+      uiState.headlessMode = false;
+      pendingRestore = true;
       await appWindow.setAlwaysOnTop(false);
+    } else if (!max && pendingRestore && !uiState.headlessMode) {
+      pendingRestore = false;
       await appWindow.setSize(800, 650);
       await appWindow.center();
     }
   }
 
+  let lastResizeAt = 0;
+  let shield: HTMLDivElement | null = null;
+
+  const nextPaint = () =>
+    Promise.race([
+      new Promise<void>((r) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => r())),
+      ),
+      new Promise<void>((r) => setTimeout(r, 100)),
+    ]);
+
+  async function raiseShield() {
+    if (shield) return;
+    shield = document.createElement("div");
+    shield.setAttribute("aria-hidden", "true");
+    shield.style.cssText =
+      "position:fixed;inset:0;z-index:2147483647;background:var(--background,#000);pointer-events:none;";
+    document.body.appendChild(shield);
+    await nextPaint(); // make sure the opaque buffer is committed before resizing
+  }
+
+  function dropShield() {
+    shield?.remove();
+    shield = null;
+  }
+
+  function settle(min = 200, max = 700, quiet = 100) {
+    return new Promise<void>((resolve) => {
+      const start = performance.now();
+      const check = () => {
+        const now = performance.now();
+        if (
+          now - start >= max ||
+          (now - start >= min && now - lastResizeAt >= quiet)
+        ) {
+          resolve();
+          return;
+        }
+        setTimeout(check, 16);
+      };
+      check();
+    });
+  }
+
+  async function headless() {
+    if (busy) return;
+    busy = true;
+    try {
+      await raiseShield();
+      if (!uiState.headlessMode) {
+        // Query fresh; uiState.isMaximized may lag behind the OS.
+        if (await appWindow.isMaximized()) await appWindow.unmaximize();
+        uiState.isMaximized = false;
+        pendingRestore = false;
+        await appWindow.setAlwaysOnTop(true);
+        await appWindow.setSize(200, 200);
+        await settle();
+        uiState.headlessMode = true;
+      } else {
+        await appWindow.setAlwaysOnTop(false);
+        await appWindow.setSize(800, 650);
+        await settle();
+        await appWindow.center();
+        uiState.headlessMode = false;
+      }
+      await tick();
+      await nextPaint();
+    } finally {
+      dropShield();
+      busy = false;
+      void syncWindowState();
+    }
+  }
+
   onMount(() => {
-    const unlisten = appWindow.onResized(() => syncWindowState());
+    const unlisten = appWindow.onResized(() => {
+      lastResizeAt = performance.now();
+      syncWindowState();
+    });
     syncWindowState();
     return unlisten;
   });
@@ -48,6 +131,7 @@
 {#if uiState.showCustom}
   <div
     data-tauri-drag-region
+    data-titlebar
     class="h-10 w-full bg-sidebar flex items-center shrink-0 select-none border-b pointer-events-auto! z-9999"
     class:px-4={isMac}
   >
