@@ -1589,21 +1589,24 @@ fn handle_ytdlp_line(sink: &SharedEventSink, id: &str, line: String) {
     }
 }
 
+fn is_http_url(u: &url::Url) -> bool {
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    match u.host() {
+        Some(url::Host::Domain(d)) => !d.is_empty(),
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => true,
+        _ => false,
+    }
+}
+
 /// Parses and validates an `http` or `https` URL with a domain or IP host.
 pub fn parse_http_url(raw: &str) -> Option<url::Url> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+    if trimmed.chars().any(char::is_control) {
         return None;
     }
-    let parsed = url::Url::parse(trimmed).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return None;
-    }
-    match parsed.host()? {
-        url::Host::Domain(d) if !d.is_empty() => Some(parsed),
-        url::Host::Ipv4(_) | url::Host::Ipv6(_) => Some(parsed),
-        _ => None,
-    }
+    url::Url::parse(trimmed).ok().filter(is_http_url)
 }
 
 /// Extracts and normalizes unique `http`/`https` URLs from text using `linkify`.
@@ -1616,11 +1619,14 @@ pub fn extract_urls(text: &str) -> Vec<String> {
     let mut urls = Vec::new();
     for link in finder.links(text) {
         let raw = link.as_str();
-        let parsed = if raw.contains("://") {
-            parse_http_url(raw)
-        } else {
-            let candidate = format!("https://{raw}");
-            parse_http_url(&candidate).filter(|u| u.domain().is_none_or(|d| d.contains('.')))
+        let parsed = match url::Url::parse(raw) {
+            Ok(u) if is_http_url(&u) => Some(u),
+            Err(url::ParseError::RelativeUrlWithoutBase) => {
+                url::Url::parse(&format!("https://{raw}"))
+                    .ok()
+                    .filter(|u| is_http_url(u) && u.domain().is_none_or(|d| d.contains('.')))
+            }
+            _ => None,
         };
         if let Some(u) = parsed {
             let href = u.to_string();
@@ -1632,31 +1638,29 @@ pub fn extract_urls(text: &str) -> Vec<String> {
     urls
 }
 
-fn url_host(link: &str) -> Option<String> {
-    let parsed = parse_http_url(link)?;
-    let raw = parsed.domain().or_else(|| parsed.host_str())?;
-    Some(raw.trim_end_matches('.').to_ascii_lowercase())
-}
-
 #[doc(hidden)]
 pub fn site_arg_matches(link: &str, domain: &str) -> bool {
-    url_host(link).is_some_and(|h| crate::cookies::host_matches(&h, domain))
+    parse_http_url(link)
+        .and_then(|u| u.host().map(|h| crate::cookies::parsed_host_matches(&h, domain)))
+        .unwrap_or(false)
 }
 
 #[doc(hidden)]
 pub fn url_host_is(link: &str, domain: &str) -> bool {
-    let dom = domain.trim().trim_matches('.').to_ascii_lowercase();
     let Some(parsed) = parse_http_url(link) else {
         return false;
     };
-    let Some(h) = parsed.domain() else {
-        return parsed
-            .host_str()
-            .is_some_and(|ip| ip.trim_matches(['[', ']']).eq_ignore_ascii_case(&dom));
+    let Ok(target) = url::Host::parse(domain.trim()) else {
+        return false;
     };
-    let h = h.trim_end_matches('.').to_ascii_lowercase();
-    let h = h.strip_prefix("www.").filter(|r| r.contains('.')).unwrap_or(&h);
-    h == dom || (dom.contains('.') && h.ends_with(&format!(".{dom}")))
+    match (parsed.host(), target) {
+        (Some(url::Host::Domain(h)), url::Host::Domain(d)) => {
+            h == d || (d.contains('.') && h.ends_with(&format!(".{d}")))
+        }
+        (Some(url::Host::Ipv4(a)), url::Host::Ipv4(b)) => a == b,
+        (Some(url::Host::Ipv6(a)), url::Host::Ipv6(b)) => a == b,
+        _ => false,
+    }
 }
 
 #[doc(hidden)]
@@ -1669,10 +1673,11 @@ pub fn is_youtube(link: &str) -> bool {
 
 #[doc(hidden)]
 pub fn matching_cookie<'a>(cookies: &'a [JobCookie], link: &str) -> Option<&'a JobCookie> {
-    let host = url_host(link)?;
+    let parsed = parse_http_url(link)?;
+    let host = parsed.host()?;
     cookies
         .iter()
-        .filter(|c| !c.domain.trim().is_empty() && crate::cookies::host_matches(&host, &c.domain))
+        .filter(|c| !c.domain.trim().is_empty() && crate::cookies::parsed_host_matches(&host, &c.domain))
         .max_by_key(|c| c.domain.trim().len())
 }
 

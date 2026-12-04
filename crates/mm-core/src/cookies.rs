@@ -328,11 +328,7 @@ pub fn delete_cookie(dir: &Path, path: &Path) -> Result<()> {
 
 pub fn match_cookie(dir: &Path, link: &str) -> Option<PathBuf> {
     let parsed = crate::download::parse_http_url(link)?;
-    let host = parsed
-        .domain()
-        .or_else(|| parsed.host_str())?
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let target = parsed.host()?;
 
     let mut profiles: Vec<(usize, PathBuf)> = std::fs::read_dir(dir)
         .ok()?
@@ -342,8 +338,8 @@ pub fn match_cookie(dir: &Path, link: &str) -> Option<PathBuf> {
             if !path.is_file() {
                 return None;
             }
-            let stem = path.file_stem().and_then(|s| s.to_str())?.to_lowercase();
-            host_matches(&host, &stem).then_some((stem.len(), path))
+            let stem = path.file_stem().and_then(|s| s.to_str())?;
+            parsed_host_matches(&target, stem).then_some((stem.len(), path))
         })
         .collect();
 
@@ -353,56 +349,53 @@ pub fn match_cookie(dir: &Path, link: &str) -> Option<PathBuf> {
 
 #[doc(hidden)]
 pub fn host_matches(host: &str, domain: &str) -> bool {
-    let norm = match normalize_domain(domain) {
-        Some(d) => d,
-        None => return false,
+    let Ok(parsed) = url::Host::parse(host.trim()) else {
+        return false;
     };
-    let host = host.trim().trim_matches('.').to_ascii_lowercase();
-    if host.is_empty() {
-        return false;
-    }
-
-    let hip = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok();
-    let dip = norm.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok();
-    if let (Some(a), Some(b)) = (hip, dip) {
-        return a == b;
-    }
-    if hip.is_some() || dip.is_some() {
-        return false;
-    }
-    if host == norm {
-        return true;
-    }
-    if norm.contains('.') {
-        return host.ends_with(&format!(".{norm}"));
-    }
-    let labels: Vec<&str> = host.split('.').collect();
-    labels.len() >= 2 && labels[labels.len() - 2] == norm
+    parsed_host_matches(&parsed, domain)
 }
 
-fn normalize_domain(raw: &str) -> Option<String> {
+pub(crate) fn parsed_host_matches<S: AsRef<str>>(host: &url::Host<S>, rule: &str) -> bool {
+    let Some(target) = parse_rule_host(rule) else {
+        return false;
+    };
+    match (host, target) {
+        (url::Host::Ipv4(a), url::Host::Ipv4(b)) => *a == b,
+        (url::Host::Ipv6(a), url::Host::Ipv6(b)) => *a == b,
+        (url::Host::Domain(h), url::Host::Domain(d)) => {
+            let h = h.as_ref().trim_end_matches('.');
+            let d = d.strip_prefix("www.").filter(|r| r.contains('.')).unwrap_or(d.as_str());
+            let d = d.trim_matches('.');
+            if h.is_empty() || d.is_empty() {
+                return false;
+            }
+            if h == d {
+                return true;
+            }
+            if d.contains('.') {
+                return h.ends_with(&format!(".{d}"));
+            }
+            h.rsplit('.').nth(1) == Some(d)
+        }
+        _ => false,
+    }
+}
+
+fn parse_rule_host(raw: &str) -> Option<url::Host<String>> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || trimmed.contains('\0') {
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
         return None;
     }
-    let dom = if trimmed.contains("://") {
-        let u = url::Url::parse(trimmed).ok()?;
-        u.domain().or_else(|| u.host_str())?.to_string()
-    } else {
-        if trimmed.contains(['/', '\\']) {
+    let host = match url::Url::parse(trimmed) {
+        Ok(u) => u.host()?.to_owned(),
+        Err(url::ParseError::RelativeUrlWithoutBase) => url::Host::parse(trimmed).ok()?,
+        Err(_) => return None,
+    };
+    if let url::Host::Domain(ref d) = host {
+        let trimmed = d.trim_matches('.');
+        if trimmed.is_empty() || trimmed.split('.').any(str::is_empty) {
             return None;
         }
-        trimmed.to_string()
-    };
-    let lc = dom.to_ascii_lowercase();
-    let clean = lc.trim_matches('.');
-    let clean = clean
-        .strip_prefix("www.")
-        .filter(|rest| rest.contains('.'))
-        .unwrap_or(clean);
-    if clean.is_empty() || clean.contains("..") {
-        None
-    } else {
-        Some(clean.to_string())
     }
+    Some(host)
 }

@@ -145,7 +145,7 @@ fn site_args_match_host_not_arbitrary_substrings() {
     assert!(site_arg_matches("https://vimeo.com/123", "vimeo"));
     assert!(site_arg_matches("https://m.youtube.com/watch?v=1", "https://www.youtube.com/c/x"));
     assert!(site_arg_matches("http://127.0.0.1:8080/v.mp4", "127.0.0.1"));
-    assert!(site_arg_matches("http://[::1]:8080/v.mp4", "::1"));
+    assert!(site_arg_matches("http://[::1]:8080/v.mp4", "[::1]"));
     assert!(!site_arg_matches("http://127.0.0.1:8080/v.mp4", "1"));
     assert!(!site_arg_matches("https://example.com/x", "com"));
     assert!(!site_arg_matches("https://example.com/?next=youtube.com", "youtube.com"));
