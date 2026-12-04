@@ -17,6 +17,8 @@ pub struct PendingDownload {
     pub backend: Option<Backend>,
     #[serde(default)]
     pub overrides: Option<Value>,
+    #[serde(default)]
+    pub paused: bool,
 }
 
 pub fn read(path: &Path) -> Vec<PendingDownload> {
@@ -51,6 +53,7 @@ pub fn read(path: &Path) -> Vec<PendingDownload> {
             url: url.to_string(),
             backend: job.backend,
             overrides: job.overrides,
+            paused: job.paused,
         });
     }
     jobs
@@ -77,6 +80,7 @@ pub fn write(path: &Path, jobs: &[PendingDownload]) -> Result<()> {
             url: url.to_string(),
             backend: job.backend,
             overrides: job.overrides.clone(),
+            paused: job.paused,
         });
     }
 

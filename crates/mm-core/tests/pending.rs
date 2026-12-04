@@ -34,16 +34,19 @@ fn round_trips_jobs_and_dedupes_urls() {
             url: "https://a.example/1".into(),
             backend: Some(Backend::YtDlp),
             overrides: Some(json!({ "yt_format": "best" })),
+            paused: true,
         },
         PendingDownload {
             url: " https://b.example/2 ".into(),
             backend: None,
             overrides: None,
+            paused: false,
         },
         PendingDownload {
             url: "https://a.example/1".into(),
             backend: None,
             overrides: None,
+            paused: false,
         },
     ];
     pending::write(&path, &jobs).unwrap();
@@ -55,11 +58,13 @@ fn round_trips_jobs_and_dedupes_urls() {
                 url: "https://a.example/1".into(),
                 backend: Some(Backend::YtDlp),
                 overrides: Some(json!({ "yt_format": "best" })),
+                paused: true,
             },
             PendingDownload {
                 url: "https://b.example/2".into(),
                 backend: None,
                 overrides: None,
+                paused: false,
             },
         ]
     );
@@ -92,6 +97,7 @@ fn drops_corrupt_and_invalid_entries() {
             url: "https://a.example/1".into(),
             backend: None,
             overrides: None,
+            paused: false,
         }]
     );
 
@@ -115,6 +121,7 @@ fn engine_round_trips_pending_jobs() {
         url: "https://a.example/1".into(),
         backend: Some(Backend::GalleryDl),
         overrides: None,
+        paused: false,
     }];
     engine.save_pending_downloads(&jobs).unwrap();
     assert_eq!(engine.pending_downloads(), jobs);

@@ -140,6 +140,7 @@ export interface PendingDownload {
   url: string;
   backend?: DownloadBackend | null;
   overrides?: Partial<Config> | null;
+  paused?: boolean;
 }
 
 export interface HistoryItem {
