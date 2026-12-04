@@ -1,8 +1,6 @@
 <div align="center">
 <img width="4536" height="1537" alt="image" src="https://github.com/user-attachments/assets/c64adb39-f522-4146-8a2b-98119a39450e" />
- 
-**A polished desktop app + server for downloading any media from any* website**
- 
+  
 [![License](https://img.shields.io/github/license/NullCode1337/MediaMagnet?color=6366f1)](https://github.com/NullCode1337/MediaMagnet/blob/main/LICENSE)
 [![Built with Tauri](https://img.shields.io/badge/built%20with-Tauri%202-6366f1)](https://tauri.app)
 [![Svelte](https://img.shields.io/badge/frontend-Svelte%205-ff3e00)](https://svelte.dev)
