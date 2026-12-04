@@ -158,6 +158,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/links/extract": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Extract HTTP(S) URLs from arbitrary text */
+        post: operations["extractLinks"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/settings": {
         parameters: {
             query?: never;
@@ -492,6 +509,12 @@ export interface components {
         DownloadAccepted: {
             /** @description The id the job will use in events. */
             id: string;
+        };
+        ExtractLinksRequest: {
+            text: string;
+        };
+        ExtractLinksResponse: {
+            urls: string[];
         };
         JobSummary: {
             id: string;
@@ -1156,6 +1179,31 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+        };
+    };
+    extractLinks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExtractLinksRequest"];
+            };
+        };
+        responses: {
+            /** @description Unique normalized URLs in order of appearance. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExtractLinksResponse"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
         };
     };
     getSettings: {

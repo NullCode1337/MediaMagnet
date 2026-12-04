@@ -91,7 +91,9 @@
     existingId?: string,
     options?: DownloadOptions,
   ): Promise<string | null> {
-    const matches = extractUrls(input);
+    const matches = transport.extractUrls
+      ? await transport.extractUrls(input)
+      : extractUrls(input);
 
     if (!matches || matches.length === 0) {
       await transport.notify("No valid URLs found in input");

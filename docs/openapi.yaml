@@ -403,6 +403,27 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /links/extract:
+    post:
+      operationId: extractLinks
+      tags: [downloads]
+      summary: Extract HTTP(S) URLs from arbitrary text
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExtractLinksRequest'
+      responses:
+        '200':
+          description: Unique normalized URLs in order of appearance.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExtractLinksResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
   /settings:
     get:
       operationId: getSettings
@@ -936,6 +957,23 @@ components:
         id:
           type: string
           description: The id the job will use in events.
+
+    ExtractLinksRequest:
+      type: object
+      required: [text]
+      properties:
+        text:
+          type: string
+
+    ExtractLinksResponse:
+      type: object
+      required: [urls]
+      properties:
+        urls:
+          type: array
+          items:
+            type: string
+            format: uri
 
     JobSummary:
       type: object

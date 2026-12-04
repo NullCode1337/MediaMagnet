@@ -81,6 +81,7 @@ pub fn run() {
             commands::settings::update_settings,
             commands::utils::check_download_path,
             commands::utils::download_root,
+            commands::utils::extract_urls,
             commands::utils::get_free_space,
             commands::utils::list_tools,
             commands::utils::notify,

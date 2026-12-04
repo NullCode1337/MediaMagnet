@@ -43,6 +43,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/downloads/{id}/archive", get(output_archive))
         .route("/downloads/{id}/pause", post(pause))
         .route("/downloads/{id}/resume", post(resume))
+        .route("/links/extract", post(extract_links))
         .route("/settings", get(get_settings).put(update_settings))
         .route("/settings/reset", post(reset_settings))
         .route(
@@ -776,6 +777,15 @@ async fn download_root(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({ "path": state.download_root.to_string_lossy() }))
 }
 
+#[derive(Debug, Deserialize)]
+struct ExtractBody {
+    text: String,
+}
+
+async fn extract_links(Json(body): Json<ExtractBody>) -> Json<Value> {
+    Json(json!({ "urls": mm_core::extract_urls(&body.text) }))
+}
+
 async fn disk(State(state): State<Arc<AppState>>) -> Response {
     let root = state.download_root.clone();
     match tokio::task::spawn_blocking(move || disk_usage(&root)).await {
@@ -977,6 +987,46 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".mm-archive"))
             .collect();
         assert!(leftovers.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn extract_links_uses_linkify() {
+        let root = std::env::temp_dir().join(format!("mm-extract-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dl = root.join("downloads");
+        let retention = Retention::open(dl.clone(), Duration::from_secs(60), root.join("ret.json"));
+        let jobs = Arc::new(Jobs::default());
+        let rt = Arc::new(ToolRuntime::new(RuntimeConfig::default()));
+        let eng = Engine::new(
+            rt,
+            root.join("cfg"),
+            root.join("data"),
+            Policy::desktop(),
+            Arc::new(NoopSink),
+        );
+        let state = Arc::new(AppState {
+            engine: eng,
+            events: EventHub::new(jobs.clone(), retention.clone()),
+            download_root: dl,
+            auth: AuthGuard::new(None, AuthPolicy::default()),
+            static_assets: StaticAssets::Embedded,
+            jobs,
+            retention,
+        });
+
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/v1/links/extract")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"text":"see https://a.example/v and b.example/g"}"#))
+            .unwrap();
+        let res = router(state).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), 1024 * 64).await.unwrap();
+        let val: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["urls"], json!(["https://a.example/v", "https://b.example/g"]));
 
         let _ = std::fs::remove_dir_all(&root);
     }

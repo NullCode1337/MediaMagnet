@@ -79,7 +79,25 @@
 
   const update: ConfigPatch = (patch) => Object.assign(local, patch);
 
-  const extractedUrls = $derived(extractUrls(text));
+  let extractedUrls = $state<string[]>([]);
+  let extractSeq = 0;
+
+  $effect(() => {
+    const raw = text;
+    extractedUrls = extractUrls(raw);
+    if (!raw.trim() || !transport.extractUrls) return;
+    const seq = ++extractSeq;
+    const ms = transport.kind === "desktop" ? 0 : 120;
+    const timer = window.setTimeout(async () => {
+      try {
+        const list = await transport.extractUrls!(raw);
+        if (seq === extractSeq) extractedUrls = list;
+      } catch {
+        // Keep local fallback preview if the host request fails.
+      }
+    }, ms);
+    return () => window.clearTimeout(timer);
+  });
 
   const backendTabs = $derived(
     (backend === "auto"
@@ -135,16 +153,19 @@
   }
 
   async function submit() {
-    if (extractedUrls.length === 0) {
-      error = "No links found in the text.";
-      return;
-    }
-
     submitting = true;
     error = null;
     try {
+      const urls = transport.extractUrls
+        ? await transport.extractUrls(text)
+        : extractedUrls;
+      extractedUrls = urls;
+      if (urls.length === 0) {
+        error = "No links found in the text.";
+        return;
+      }
       const patch = overrides();
-      const failure = await addTasks(extractedUrls, {
+      const failure = await addTasks(urls, {
         backend: backend === "auto" ? null : backend,
         overrides: Object.keys(patch).length > 0 ? patch : null,
       });

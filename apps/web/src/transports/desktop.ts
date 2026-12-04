@@ -105,6 +105,7 @@ export function createDesktopTransport(): Transport {
     appVersion: () => getVersion(),
     openUrl: (url) => openUrl(url),
 
+    extractUrls: (text) => invoke<string[]>("extract_urls", { text }),
     download: (url, id, options?: DownloadOptions) =>
       invoke("downloader", {
         url,

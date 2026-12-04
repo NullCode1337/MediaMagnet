@@ -141,6 +141,11 @@ pub async fn list_tools(app: State<'_, App>) -> Result<Vec<ToolStatus>, String> 
 }
 
 #[tauri::command]
+pub fn extract_urls(text: String) -> Vec<String> {
+    mm_core::extract_urls(&text)
+}
+
+#[tauri::command]
 pub fn reset_python_deps(app: State<'_, App>) -> Result<(), String> {
     app.runtime
         .reset_python_overlay()

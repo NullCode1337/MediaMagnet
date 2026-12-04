@@ -428,6 +428,10 @@ export function createHttpTransport(
     },
     // The server owns the download root; there is no path for the client to pick.
     checkDownloadPath: async () => {},
+    extractUrls: async (text) => {
+      const res = await send("POST", "/links/extract", { text });
+      return (res as { urls: string[] }).urls;
+    },
     freeSpace: async () => {
       const usage = await request<{ used_percent: number }>(
         "/paths/disk-usage",

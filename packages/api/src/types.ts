@@ -89,6 +89,7 @@ export interface Transport extends Environment {
   openUrl(url: string): Promise<void>;
 
   // downloads
+  extractUrls?(text: string): Promise<string[]>;
   download(url: string, id: string, options?: DownloadOptions): Promise<void>;
   pause(id: string): Promise<void>;
   /** Resumes a paused job where the host keeps its request (browser server). */
