@@ -397,7 +397,6 @@ pub fn archive_file_name(url: &str) -> String {
 async fn output_archive(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
-    headers: HeaderMap,
 ) -> Response {
     let Some(job) = state.jobs.summary(&id) else {
         return error(
@@ -414,90 +413,128 @@ async fn output_archive(
         );
     }
 
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or(0);
-    let zip_name = format!(".mm-archive-{id}-{stamp}.zip");
-    let zip_path = state.download_root.join(&zip_name);
-    let cleanup_zip = zip_path.clone();
     let root = state.download_root.clone();
     let files = job.files.clone();
+    let entries = tokio::task::spawn_blocking(move || resolve_archive_files(&root, files))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    let entries = match entries {
+        Ok(list) if list.is_empty() => {
+            return error(
+                StatusCode::NOT_FOUND,
+                "no_output_file",
+                format!("download {id} has no recorded output files"),
+            );
+        }
+        Ok(list) => list,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "archive_failed", e),
+    };
 
-    let built = tokio::task::spawn_blocking(move || -> std::result::Result<(), String> {
-        let root = root.canonicalize().map_err(|e| e.to_string())?;
-        let file = std::fs::File::create(&zip_path).map_err(|e| e.to_string())?;
-        let mut zip = zip::ZipWriter::new(file);
-        let options = zip::write::SimpleFileOptions::default()
+    let (tx, rx) =
+        tokio::sync::mpsc::channel::<std::result::Result<axum::body::Bytes, std::io::Error>>(4);
+    tokio::task::spawn_blocking(move || {
+        let mut zip = zip::ZipWriter::new_stream(ZipChannelWriter::new(tx.clone()));
+        let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
-
-        for relative in files {
-            let name = relative.replace('\\', "/");
-            let name = name.trim_start_matches("./");
-            if name.is_empty() || name.split('/').any(|part| part.is_empty() || part == "..") {
-                continue;
-            }
-            let Ok(path) = root.join(name).canonicalize() else {
+        for (name, path) in entries {
+            let Ok(mut src) = std::fs::File::open(&path) else {
                 continue;
             };
-            if !path.starts_with(&root) || !path.is_file() {
-                continue;
-            }
-            let Ok(mut input) = std::fs::File::open(&path) else {
-                continue;
-            };
-            if let Err(e) = zip.start_file(name, options) {
-                drop(zip);
-                let _ = std::fs::remove_file(&zip_path);
-                return Err(e.to_string());
-            }
-            if let Err(e) = std::io::copy(&mut input, &mut zip) {
-                drop(zip);
-                let _ = std::fs::remove_file(&zip_path);
-                return Err(e.to_string());
+            if let Err(e) = zip
+                .start_file(&name, opts)
+                .and_then(|_| std::io::copy(&mut src, &mut zip).map_err(Into::into))
+            {
+                let _ = tx.blocking_send(Err(std::io::Error::other(e)));
+                return;
             }
         }
+        match zip.finish() {
+            Ok(mut w) => {
+                use std::io::Write as _;
+                let _ = w.flush();
+            }
+            Err(e) => {
+                let _ = tx.blocking_send(Err(std::io::Error::other(e)));
+            }
+        }
+    });
 
-        if let Err(e) = zip.finish() {
-            let _ = std::fs::remove_file(&zip_path);
-            return Err(e.to_string());
-        }
-        Ok(())
-    })
-    .await;
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let file_name = archive_file_name(&job.url);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/zip")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CONTENT_SECURITY_POLICY, FILE_CSP)
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename*=UTF-8''{}", files::encode_path(&file_name)),
+        )
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "archive_failed", e.to_string()))
+}
 
-    match built {
-        Ok(Ok(())) => {
-            state.retention.record(&id, std::slice::from_ref(&zip_name));
-            let mut response = files::serve(
-                &state.download_root,
-                &zip_name,
-                headers,
-                files::Disposition::Attachment,
-                Some(files::DeleteAfter {
-                    retention: state.retention.clone(),
-                    job_id: id,
-                }),
-                Some(archive_file_name(&job.url)),
-            )
-            .await;
-            if response.status().is_success() {
-                response.headers_mut().insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/zip"),
-                );
-            }
-            response
+fn resolve_archive_files(
+    root: &std::path::Path,
+    files: Vec<String>,
+) -> std::result::Result<Vec<(String, std::path::PathBuf)>, String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for relative in files {
+        let name = relative.replace('\\', "/");
+        let name = name.trim_start_matches("./");
+        if name.is_empty() || name.split('/').any(|part| part.is_empty() || part == "..") {
+            continue;
         }
-        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, "archive_failed", e),
-        Err(e) => {
-            let _ = std::fs::remove_file(&cleanup_zip);
-            error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "archive_failed",
-                e.to_string(),
-            )
+        let Ok(path) = root.join(name).canonicalize() else {
+            continue;
+        };
+        if path.starts_with(&root) && path.is_file() {
+            out.push((name.to_string(), path));
         }
+    }
+    Ok(out)
+}
+
+struct ZipChannelWriter {
+    tx: tokio::sync::mpsc::Sender<std::result::Result<axum::body::Bytes, std::io::Error>>,
+    buf: Vec<u8>,
+}
+
+impl ZipChannelWriter {
+    fn new(
+        tx: tokio::sync::mpsc::Sender<std::result::Result<axum::body::Bytes, std::io::Error>>,
+    ) -> Self {
+        Self {
+            tx,
+            buf: Vec::with_capacity(64 * 1024),
+        }
+    }
+
+    fn flush_buf(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::take(&mut self.buf);
+        self.tx
+            .blocking_send(Ok(axum::body::Bytes::from(chunk)))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client closed"))
+    }
+}
+
+impl std::io::Write for ZipChannelWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        if self.buf.len() >= 64 * 1024 {
+            self.flush_buf()?;
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.flush_buf()
     }
 }
 
@@ -748,8 +785,14 @@ async fn download_root(State(state): State<Arc<AppState>>) -> Json<Value> {
 }
 
 async fn disk(State(state): State<Arc<AppState>>) -> Response {
-    match disk_usage(&state.download_root) {
-        Ok(usage) => Json(json!({ "used_percent": usage.used_percent })).into_response(),
+    let root = state.download_root.clone();
+    match tokio::task::spawn_blocking(move || disk_usage(&root)).await {
+        Ok(Ok(usage)) => Json(json!({ "used_percent": usage.used_percent })).into_response(),
+        Ok(Err(e)) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "disk_usage_failed",
+            e.to_string(),
+        ),
         Err(e) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "disk_usage_failed",
@@ -860,5 +903,89 @@ fn mime_for(path: &std::path::Path) -> &'static str {
         Some("woff2") => "font/woff2",
         Some("wasm") => "application/wasm",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assets::StaticAssets;
+    use crate::auth::{AuthGuard, AuthPolicy};
+    use crate::events::EventHub;
+    use crate::jobs::Jobs;
+    use crate::retention::Retention;
+    use mm_core::events::{CoreEvent, EventSink};
+    use mm_core::{DownloadRequest, Engine, Policy, RuntimeConfig, ToolRuntime};
+    use std::io::Read as _;
+    use tower::ServiceExt as _;
+
+    struct NoopSink;
+    impl EventSink for NoopSink {
+        fn emit(&self, _event: CoreEvent) {}
+    }
+
+    #[tokio::test]
+    async fn archive_streams_zip_without_temp_files() {
+        let root = std::env::temp_dir().join(format!("mm-archive-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dl = root.join("downloads");
+        std::fs::create_dir_all(dl.join("sub")).unwrap();
+        std::fs::write(dl.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(dl.join("sub/b.txt"), b"bravo").unwrap();
+
+        let retention = Retention::open(dl.clone(), Duration::from_secs(60), root.join("ret.json"));
+        let jobs = Arc::new(Jobs::default());
+        jobs.insert(DownloadRequest {
+            id: "job-zip".into(),
+            url: "https://example.com/set".into(),
+            backend: None,
+            base_dir: dl.clone(),
+            settings: None,
+            cookies: None,
+            overrides: None,
+        });
+        jobs.set_finished("job-zip", vec!["a.txt".into(), "sub/b.txt".into()]);
+
+        let rt = Arc::new(ToolRuntime::new(RuntimeConfig::default()));
+        let eng = Engine::new(
+            rt,
+            root.join("cfg"),
+            root.join("data"),
+            Policy::desktop(),
+            Arc::new(NoopSink),
+        );
+        let state = Arc::new(AppState {
+            engine: eng,
+            events: EventHub::new(jobs.clone(), retention.clone()),
+            download_root: dl.clone(),
+            auth: AuthGuard::new(None, AuthPolicy::default()),
+            static_assets: StaticAssets::Embedded,
+            jobs,
+            retention,
+        });
+
+        let req = axum::http::Request::builder()
+            .uri("/api/v1/downloads/job-zip/archive")
+            .body(Body::empty())
+            .unwrap();
+        let res = router(state).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "application/zip");
+
+        let body = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        let mut arc = zip::ZipArchive::new(std::io::Cursor::new(body)).unwrap();
+        assert_eq!(arc.len(), 2);
+        let mut s = String::new();
+        arc.by_name("sub/b.txt").unwrap().read_to_string(&mut s).unwrap();
+        assert_eq!(s, "bravo");
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dl)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".mm-archive"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

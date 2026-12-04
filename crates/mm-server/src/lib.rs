@@ -44,15 +44,19 @@ pub enum CustomArgs {
 }
 
 impl CustomArgs {
-    fn from_env() -> Self {
-        match std::env::var("MM_ALLOW_CUSTOM_ARGS") {
-            Err(_) => Self::Unrestricted,
-            Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw {
+            Some(value) => match value.trim().to_ascii_lowercase().as_str() {
                 "0" | "false" | "no" | "off" => Self::Off,
-                "filtered" | "safe" => Self::Filtered,
-                _ => Self::Unrestricted,
+                "1" | "true" | "yes" | "on" | "unrestricted" => Self::Unrestricted,
+                _ => Self::Filtered,
             },
+            None => Self::Filtered,
         }
+    }
+
+    fn from_env() -> Self {
+        Self::parse(std::env::var("MM_ALLOW_CUSTOM_ARGS").ok().as_deref())
     }
 
     fn describe(self) -> &'static str {
@@ -390,4 +394,19 @@ async fn serve(config: Config) -> Result<(), String> {
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     println!("[MediaMagnet][Server] shutting down");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CustomArgs;
+
+    #[test]
+    fn custom_args_defaults_to_filtered() {
+        assert_eq!(CustomArgs::parse(None), CustomArgs::Filtered);
+        assert_eq!(CustomArgs::parse(Some("filtered")), CustomArgs::Filtered);
+        assert_eq!(CustomArgs::parse(Some("off")), CustomArgs::Off);
+        assert_eq!(CustomArgs::parse(Some("0")), CustomArgs::Off);
+        assert_eq!(CustomArgs::parse(Some("1")), CustomArgs::Unrestricted);
+        assert_eq!(CustomArgs::parse(Some("unrestricted")), CustomArgs::Unrestricted);
+    }
 }
