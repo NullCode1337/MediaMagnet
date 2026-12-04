@@ -218,35 +218,31 @@ impl Engine {
     }
 
     pub fn settings(&self) -> Settings {
+        let mut cache = self.settings_cache.lock().unwrap_or_else(|e| e.into_inner());
         let (modified, len) = settings_stamp(&self.config_dir);
-        if let Ok(cache) = self.settings_cache.lock() {
-            if let Some(cached) = cache.as_ref() {
-                if cached.modified == modified && cached.len == len {
-                    return cached.settings.clone();
-                }
+        if let Some(cached) = cache.as_ref() {
+            if cached.modified == modified && cached.len == len {
+                return cached.settings.clone();
             }
         }
         let loaded = Settings::load_from(&self.config_dir);
-        if let Ok(mut cache) = self.settings_cache.lock() {
-            *cache = Some(CachedSettings {
-                modified,
-                len,
-                settings: loaded.clone(),
-            });
-        }
+        *cache = Some(CachedSettings {
+            modified,
+            len,
+            settings: loaded.clone(),
+        });
         loaded
     }
 
     pub fn save_settings(&self, settings: &Settings) -> Result<()> {
+        let mut cache = self.settings_cache.lock().unwrap_or_else(|e| e.into_inner());
         settings.save_to(&self.config_dir).map_err(Error::Msg)?;
         let (modified, len) = settings_stamp(&self.config_dir);
-        if let Ok(mut cache) = self.settings_cache.lock() {
-            *cache = Some(CachedSettings {
-                modified,
-                len,
-                settings: settings.clone(),
-            });
-        }
+        *cache = Some(CachedSettings {
+            modified,
+            len,
+            settings: settings.clone(),
+        });
         Ok(())
     }
 
@@ -366,16 +362,12 @@ impl Engine {
         if url_host_is(url, "spotify.com") {
             return (Backend::SpotDl, None);
         }
+        if is_youtube(url) {
+            return (Backend::YtDlp, None);
+        }
 
         match self.probe_ytdlp(url, spec).await {
             Ok(()) => (Backend::YtDlp, None),
-            Err(reason) if is_youtube(url) => {
-                println!(
-                    "[MediaMagnet] yt-dlp probe failed ({}); gallery-dl cannot handle YouTube, keeping yt-dlp",
-                    reason
-                );
-                (Backend::YtDlp, None)
-            }
             Err(reason) => {
                 println!(
                     "[MediaMagnet] yt-dlp probe failed ({}), falling back to gallery-dl",
@@ -496,8 +488,7 @@ impl Engine {
         }
 
         for item in site_args {
-            let applies = !item.domain.trim().is_empty()
-                && url.to_lowercase().contains(&item.domain.to_lowercase());
+            let applies = site_arg_matches(url, &item.domain);
             if applies && !item.args.trim().is_empty() {
                 let tokens = self
                     .policy
@@ -560,8 +551,6 @@ impl Engine {
             .await
             .map_err(|e| Error::Msg(format!("{} backend error: {}", backend.as_str(), e)))?;
 
-        let youtube = is_youtube(url);
-
         match backend {
             Backend::SpotDl => {
                 cmd.args([
@@ -601,26 +590,24 @@ impl Engine {
                     cmd.args(["--trim-filenames", &limit.to_string()]);
                 }
 
-                if youtube {
-                    if !settings.yt_format.is_empty() {
-                        cmd.args(["-f", &settings.yt_format]);
-                    }
+                if !settings.yt_format.is_empty() {
+                    cmd.args(["-f", &settings.yt_format]);
+                }
 
-                    if let Some(args) = recode_args(&settings.yt_recode_format) {
-                        cmd.args(args);
-                    }
+                if let Some(args) = recode_args(&settings.yt_recode_format) {
+                    cmd.args(args);
+                }
 
-                    if settings.yt_embed_thumbnail {
-                        cmd.arg("--embed-thumbnail");
-                    }
+                if settings.yt_embed_thumbnail {
+                    cmd.arg("--embed-thumbnail");
+                }
 
-                    if settings.yt_embed_subs {
-                        cmd.args(["--write-subs", "--write-auto-sub", "--embed-subs"]);
-                    }
+                if settings.yt_embed_subs {
+                    cmd.args(["--write-subs", "--write-auto-sub", "--embed-subs"]);
+                }
 
-                    if settings.yt_restrict_filenames {
-                        cmd.arg("--restrict-filenames");
-                    }
+                if settings.yt_restrict_filenames {
+                    cmd.arg("--restrict-filenames");
                 }
 
                 self.apply_args(
@@ -910,8 +897,14 @@ impl Engine {
     ) -> Result<Outcome> {
         let id = id.to_string();
         std::fs::create_dir_all(base)?;
-        cmd.current_dir(base);
-        let started_at = SystemTime::now();
+        let dl_before = (backend == Backend::GalleryDl).then(|| dir_entries(&base.join("directlink")));
+        // Run spotdl in an isolated stage dir so shared folders never mix files.
+        let stage = (backend == Backend::SpotDl).then(|| base.join(format!(".mm-spotdl-{}", unique_suffix())));
+        let _stage_guard = stage.as_deref().map(|dir| {
+            let _ = std::fs::create_dir_all(dir);
+            StageGuard(dir.to_path_buf())
+        });
+        cmd.current_dir(stage.as_deref().unwrap_or(base));
         let files = Arc::new(Mutex::new(Vec::<String>::new()));
 
         let total = if backend == Backend::GalleryDl {
@@ -1024,14 +1017,28 @@ impl Engine {
         let err = err.unwrap_or_default();
         let name_err = name_err.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
+        if backend == Backend::SpotDl {
+            if let Some(dir) = stage.as_deref() {
+                let moved = collect_staged_files(dir, base)?;
+                let mut list = files.lock().unwrap_or_else(|e| e.into_inner());
+                list.extend(moved);
+            }
+        }
+
         if backend == Backend::GalleryDl {
-            self.postprocess_directlink(base)?;
-            // Rewrite paths moved out of `directlink/` by `postprocess_directlink`.
+            let moved = {
+                let seen = files.lock().unwrap_or_else(|e| e.into_inner());
+                self.postprocess_directlink(base, &seen, dl_before.as_ref())?
+            };
             let mut list = files.lock().unwrap_or_else(|e| e.into_inner());
-            for f in list.iter_mut() {
-                if let Some(name) = f.strip_prefix("directlink/") {
-                    let dom = name.split('_').next().unwrap_or("unknown");
-                    *f = format!("{dom}/{name}");
+            if !moved.is_empty() && list.is_empty() {
+                list.extend(moved);
+            } else {
+                for f in list.iter_mut() {
+                    if let Some(name) = f.strip_prefix("directlink/") {
+                        let dom = name.split('_').next().unwrap_or("unknown");
+                        *f = format!("{dom}/{name}");
+                    }
                 }
             }
         }
@@ -1042,7 +1049,7 @@ impl Engine {
                 return Err(msg.into());
             }
             println!("[MediaMagnet] Skipped a file with an overlong name, keeping the others: {msg}");
-            return Ok(Outcome::Finished(collect_files(base, &files, started_at)?));
+            return Ok(Outcome::Finished(collect_files(&files)));
         }
 
         if let Some(e) = wait_err {
@@ -1064,7 +1071,7 @@ impl Engine {
             }
         }
 
-        Ok(Outcome::Finished(collect_files(base, &files, started_at)?))
+        Ok(Outcome::Finished(collect_files(&files)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1207,36 +1214,59 @@ impl Engine {
         })
     }
 
-    fn postprocess_directlink(&self, base_dir: &Path) -> Result<()> {
+    fn postprocess_directlink(
+        &self,
+        base_dir: &Path,
+        recorded: &[String],
+        before: Option<&HashSet<String>>,
+    ) -> Result<Vec<String>> {
         let dl_path = base_dir.join("directlink");
-        if dl_path.exists() && dl_path.is_dir() {
+        if !dl_path.is_dir() {
+            return Ok(Vec::new());
+        }
+
+        let mut names: Vec<String> = recorded
+            .iter()
+            .filter_map(|f| f.strip_prefix("directlink/").map(str::to_string))
+            .collect();
+        if names.is_empty() && recorded.is_empty() {
             for entry in std::fs::read_dir(&dl_path)? {
                 let path = entry?.path();
-                if path.is_file() {
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        if name.to_lowercase().contains("part") {
-                            continue;
-                        }
-                        let domain = name.split('_').next().unwrap_or("unknown");
-                        if domain.is_empty()
-                            || domain == "."
-                            || domain == ".."
-                            || domain.contains(['/', '\\', '\0'])
-                        {
-                            continue;
-                        }
-                        let domain_dir = base_dir.join(domain);
-                        // Idempotent: concurrent jobs can target the same host directory.
-                        std::fs::create_dir_all(&domain_dir)?;
-                        std::fs::rename(&path, domain_dir.join(name))?;
-                    }
+                if !path.is_file() {
+                    continue;
                 }
-            }
-            if dl_path.read_dir()?.next().is_none() {
-                std::fs::remove_dir(dl_path)?;
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if before.is_some_and(|prev| prev.contains(name))
+                    || name.to_lowercase().contains("part")
+                {
+                    continue;
+                }
+                names.push(name.to_string());
             }
         }
-        Ok(())
+
+        let mut moved = Vec::new();
+        for name in names {
+            if name.to_lowercase().contains("part") {
+                continue;
+            }
+            let src = dl_path.join(&name);
+            if !src.is_file() {
+                continue;
+            }
+            let dom = name.split('_').next().unwrap_or("unknown");
+            if dom.is_empty() || dom == "." || dom == ".." || dom.contains(['/', '\\', '\0']) {
+                continue;
+            }
+            let dom_dir = base_dir.join(dom);
+            std::fs::create_dir_all(&dom_dir)?;
+            std::fs::rename(&src, dom_dir.join(&name))?;
+            moved.push(format!("{dom}/{name}"));
+        }
+        let _ = std::fs::remove_dir(&dl_path);
+        Ok(moved)
     }
 
     async fn clean_tempfiles(
@@ -1560,8 +1590,22 @@ fn handle_ytdlp_line(sink: &SharedEventSink, id: &str, line: String) {
 }
 
 fn url_host(link: &str) -> Option<String> {
-    let host = url::Url::parse(link).ok()?.host_str()?.to_ascii_lowercase();
+    let host = url::Url::parse(link)
+        .ok()?
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     Some(host.trim_start_matches("www.").to_string())
+}
+
+#[doc(hidden)]
+pub fn site_arg_matches(link: &str, domain: &str) -> bool {
+    let dom = domain.trim().to_ascii_lowercase();
+    let dom = dom.trim_start_matches("www.").trim_end_matches('.');
+    if dom.is_empty() {
+        return false;
+    }
+    url_host(link).is_some_and(|h| crate::cookies::host_matches(&h, dom))
 }
 
 #[doc(hidden)]
@@ -1764,23 +1808,79 @@ pub fn long_dir(message: &str) -> bool {
         .is_some_and(|longest| parts.last() != Some(longest))
 }
 
-/// Fallback for backends that do not print paths (spotdl): every file written
-/// after the job started, relative to `base_dir`.
-fn collect_files(
-    base_dir: &Path,
-    output_files: &Arc<Mutex<Vec<String>>>,
-    started_at: std::time::SystemTime,
-) -> Result<Vec<String>> {
+fn collect_files(output_files: &Arc<Mutex<Vec<String>>>) -> Vec<String> {
     let mut files = output_files
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    if files.is_empty() {
-        files = scan_recent_files(base_dir, started_at);
-    }
     files.sort();
     files.dedup();
-    Ok(files)
+    files
+}
+
+struct StageGuard(PathBuf);
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn dir_entries(dir: &Path) -> HashSet<String> {
+    std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect()
+}
+
+fn collect_staged_files(stage: &Path, base: &Path) -> Result<Vec<String>> {
+    let mut moved = Vec::new();
+    let mut stack = vec![stage.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if matches!(ext.as_str(), "part" | "ytdl" | "temp" | "tmp" | "m3u" | "m3u8") {
+                continue;
+            }
+            let Ok(rel) = path.strip_prefix(stage) else {
+                continue;
+            };
+            let dst = base.join(rel);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::rename(&path, &dst)?;
+            moved.push(
+                rel.components()
+                    .map(|p| p.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            );
+        }
+    }
+    Ok(moved)
 }
 
 fn temp_target(base: &Path, line: &str) -> Option<PathBuf> {
@@ -1832,71 +1932,4 @@ fn clean_output_dirs(base: &Path, outputs: &[String]) {
             }
         }
     }
-}
-
-fn scan_recent_files(base_dir: &Path, since: std::time::SystemTime) -> Vec<String> {
-    let Ok(base) = base_dir.canonicalize() else {
-        return Vec::new();
-    };
-
-    let mut found = Vec::new();
-    let mut stack = vec![(base.clone(), 0usize)];
-    while let Some((dir, depth)) = stack.pop() {
-        if depth > 4 {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
-            let path = entry.path();
-            let Ok(metadata) = entry.metadata() else {
-                continue;
-            };
-            if metadata.is_dir() {
-                stack.push((path, depth + 1));
-                continue;
-            }
-            if !metadata.is_file() {
-                continue;
-            }
-
-            let recent = metadata
-                .modified()
-                .ok()
-                .and_then(|modified| modified.checked_add(std::time::Duration::from_secs(2)))
-                .map(|modified| modified >= since)
-                .unwrap_or(false);
-            if !recent {
-                continue;
-            }
-
-            let extension = path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            if matches!(
-                extension.as_str(),
-                "part" | "ytdl" | "temp" | "tmp" | "m3u" | "m3u8"
-            ) {
-                continue;
-            }
-
-            if let Ok(relative) = path.strip_prefix(&base) {
-                found.push(
-                    relative
-                        .components()
-                        .map(|part| part.as_os_str().to_string_lossy())
-                        .collect::<Vec<_>>()
-                        .join("/"),
-                );
-            }
-        }
-    }
-    found
 }

@@ -2,12 +2,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use mm_core::download::{
-    contains_separator, is_youtube, long_dir, matching_cookie, mtime_flag, recode_args, too_long,
-    url_host_is, with_warnings, ytdlp_challenge, ytdlp_cookie_retry, Backend, JobCookie,
+    contains_separator, is_youtube, long_dir, matching_cookie, mtime_flag, recode_args,
+    site_arg_matches, too_long, url_host_is, with_warnings, ytdlp_challenge, ytdlp_cookie_retry,
+    Backend, JobCookie,
 };
 use mm_core::events::{CoreEvent, EventSink, SharedEventSink};
 use mm_core::runtime::{RuntimeConfig, ToolRuntime};
-use mm_core::{DownloadRequest, DownloadState, Engine, Policy};
+use mm_core::{DownloadRequest, DownloadState, Engine, Policy, Settings};
 
 fn cookie(domain: &str, content: &str) -> JobCookie {
     JobCookie {
@@ -136,6 +137,15 @@ fn job_cookie_matches_the_most_specific_domain() {
     );
     assert!(matching_cookie(&cookies, "https://vimeo.com/1").is_none());
     assert!(matching_cookie(&cookies, "https://evil.com/?x=youtube").is_none());
+}
+
+#[test]
+fn site_args_match_host_not_arbitrary_substrings() {
+    assert!(site_arg_matches("https://www.YouTube.com/watch?v=1", "WWW.youtube.com"));
+    assert!(site_arg_matches("https://vimeo.com/123", "vimeo"));
+    assert!(!site_arg_matches("https://example.com/?next=youtube.com", "youtube.com"));
+    assert!(!site_arg_matches("https://notyoutube.com/watch?v=1", "youtube.com"));
+    assert!(!site_arg_matches("https://example.com/x", ""));
 }
 
 #[test]
@@ -506,6 +516,154 @@ async fn pause_then_immediate_resume_keeps_job_cancellable() {
         "expected Cancelled event, got {:?}",
         events
     );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn non_youtube_gets_ytdlp_options_and_youtube_skips_probe() {
+    let root = test_temp_dir("ytdlp-args-probe");
+    let config = root.join("config");
+    let data = root.join("data");
+    let overlay = root.join("overlay");
+    let pkg = overlay.join("yt_dlp");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&pkg).unwrap();
+
+    let log = root.join("calls.log");
+    std::fs::write(pkg.join("__init__.py"), "__version__ = '2026.1.1'\n").unwrap();
+    std::fs::write(
+        pkg.join("__main__.py"),
+        [
+            "import pathlib, sys".to_string(),
+            "args = sys.argv[1:]".to_string(),
+            "if '--version' in args:".to_string(),
+            "    print('2026.1.1')".to_string(),
+            "    sys.exit(0)".to_string(),
+            format!("with open({log:?}, 'a') as f:"),
+            "    f.write(' '.join(args) + '\\n')".to_string(),
+            "if '--no-download' in args:".to_string(),
+            "    print('title')".to_string(),
+            "    sys.exit(0)".to_string(),
+            "p = pathlib.Path('out.mp4')".to_string(),
+            "p.write_bytes(b'ok')".to_string(),
+            "print(str(p.resolve()))".to_string(),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let python = which::which("python3").unwrap();
+    let rt = Arc::new(ToolRuntime::new(RuntimeConfig {
+        bundled_tools_dir: None,
+        overlay_dir: Some(overlay),
+        python_path: Some(python),
+    }));
+    let sink = Arc::new(RecordingSink::default());
+    let eng = Engine::new(rt, config, data, Policy::desktop(), sink.clone());
+    let cfg = Settings {
+        yt_format: "bestvideo+bestaudio".into(),
+        yt_restrict_filenames: true,
+        ..Default::default()
+    };
+    eng.save_settings(&cfg).unwrap();
+    assert_eq!(eng.settings().yt_format, "bestvideo+bestaudio");
+
+    let out = root.join("downloads");
+    std::fs::create_dir_all(&out).unwrap();
+    eng.run_job(DownloadRequest {
+        id: "yt-1".into(),
+        url: "https://www.youtube.com/watch?v=abc".into(),
+        backend: None,
+        base_dir: out.clone(),
+        settings: None,
+        cookies: None,
+        overrides: None,
+    })
+    .await;
+    eng.run_job(DownloadRequest {
+        id: "vm-1".into(),
+        url: "https://vimeo.com/12345".into(),
+        backend: Some(Backend::YtDlp),
+        base_dir: out,
+        settings: None,
+        cookies: None,
+        overrides: None,
+    })
+    .await;
+
+    let calls: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(calls.len(), 2, "expected no extra probe call: {calls:?}");
+    assert!(calls[1].contains("-f bestvideo+bestaudio"));
+    assert!(calls[1].contains("--restrict-filenames"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn spotdl_staging_isolates_concurrent_outputs() {
+    let root = test_temp_dir("spotdl-iso");
+    let config = root.join("config");
+    let data = root.join("data");
+    let overlay = root.join("overlay");
+    let pkg = overlay.join("spotdl");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&pkg).unwrap();
+
+    std::fs::write(pkg.join("__init__.py"), "__version__ = '4.2.0'\n").unwrap();
+    std::fs::write(
+        pkg.join("__main__.py"),
+        [
+            "import pathlib, sys",
+            "if '--version' in sys.argv:",
+            "    print('4.2.0')",
+            "    sys.exit(0)",
+            "d = pathlib.Path('Playlist')",
+            "d.mkdir(exist_ok=True)",
+            "(d / 'track.mp3').write_bytes(b'audio')",
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let python = which::which("python3").unwrap();
+    let rt = Arc::new(ToolRuntime::new(RuntimeConfig {
+        bundled_tools_dir: None,
+        overlay_dir: Some(overlay),
+        python_path: Some(python),
+    }));
+    let sink = Arc::new(RecordingSink::default());
+    let eng = Engine::new(rt, config, data, Policy::desktop(), sink.clone());
+    let out = root.join("downloads");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("other-job.mp4"), b"video").unwrap();
+
+    eng.run_job(DownloadRequest {
+        id: "sp-1".into(),
+        url: "https://open.spotify.com/track/1".into(),
+        backend: Some(Backend::SpotDl),
+        base_dir: out.clone(),
+        settings: None,
+        cookies: None,
+        overrides: None,
+    })
+    .await;
+
+    let events = sink.snapshot();
+    let finished = events.iter().find_map(|e| match e {
+        CoreEvent::DownloadFinished { id, files } if id == "sp-1" => Some(files.clone()),
+        _ => None,
+    });
+    assert_eq!(finished, Some(vec!["Playlist/track.mp3".to_string()]));
+    assert!(out.join("Playlist/track.mp3").is_file());
 
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -60,11 +60,12 @@ pub struct DiskUsage {
 
 /// Used-space percentage of the filesystem holding `path`.
 pub fn disk_usage(path: &Path) -> Result<DiskUsage> {
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let disks = sysinfo::Disks::new_with_refreshed_list();
 
     let disk = disks
         .iter()
-        .filter(|d| path.starts_with(d.mount_point()))
+        .filter(|d| target.starts_with(d.mount_point()))
         .max_by_key(|d| d.mount_point().as_os_str().len());
 
     match disk {
