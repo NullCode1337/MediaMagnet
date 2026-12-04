@@ -104,7 +104,17 @@
         continue;
       }
 
-      if (!existingId) {
+      const paused = !existingId
+        ? tasks.find((t) => t.url === url && t.isPaused)
+        : undefined;
+      if (paused) {
+        if (!options) {
+          await resumeDownload(paused.id);
+          continue;
+        }
+        await transport.cancel(paused.id, paused.url).catch(() => {});
+        removeTask(paused.id);
+      } else if (!existingId) {
         tasks = tasks.filter(
           (t) => t.url !== url || t.isDownloading || t.isPaused,
         );
@@ -201,8 +211,13 @@
   async function checkFailedDownloads() {
     if (transport.kind !== "desktop" || !transport.pendingFailedDownloads) return;
     try {
-      const urls = await transport.pendingFailedDownloads();
-      if (urls.length === 0) return;
+      const all = await transport.pendingFailedDownloads();
+      if (all.length === 0) return;
+      const urls = all.filter((u) => !tasks.some((t) => t.url === u));
+      if (urls.length === 0) {
+        await transport.clearFailedDownloads?.();
+        return;
+      }
       failedUrls = urls;
       failedOpen = true;
     } catch (err) {
@@ -224,7 +239,7 @@
     }
   }
 
-  /** Restarts jobs that were still downloading or paused when the app closed. */
+  /** Restarts jobs that were still downloading or restores paused jobs on launch. */
   async function restorePendingDownloads() {
     if (transport.kind !== "desktop" || !transport.pendingDownloads) {
       pendingReady = true;
@@ -232,18 +247,37 @@
     }
     try {
       const jobs = await transport.pendingDownloads();
-      const resumed = jobs.filter(
+      const pending = jobs.filter(
         (job) => job.url && !tasks.some((task) => task.url === job.url),
       );
-      for (const job of resumed) {
+      let activeCount = 0;
+      for (const job of pending) {
+        if (job.paused) {
+          tasks = [
+            ...tasks,
+            {
+              id: randomId(),
+              url: job.url,
+              status: "Paused",
+              progress: 0,
+              isDownloading: false,
+              isPaused: true,
+              error: null,
+              backend: job.backend ?? null,
+              overrides: job.overrides ?? null,
+            },
+          ];
+          continue;
+        }
+        activeCount += 1;
         await startDownload(job.url, undefined, {
           backend: job.backend ?? null,
           overrides: job.overrides ?? null,
         });
       }
-      if (resumed.length > 0) {
+      if (activeCount > 0) {
         toast(
-          `Resuming ${resumed.length} download${resumed.length === 1 ? "" : "s"}…`,
+          `Resuming ${activeCount} download${activeCount === 1 ? "" : "s"}…`,
         );
       }
     } catch (err) {
@@ -260,6 +294,7 @@
         url: task.url,
         backend: task.backend ?? null,
         overrides: task.overrides ?? null,
+        paused: task.isPaused,
       })),
   );
   const activePendingKey = $derived(JSON.stringify(activePending));
@@ -283,9 +318,13 @@
       );
   });
 
-  onMount(restoreJobs);
-  onMount(checkFailedDownloads);
-  onMount(restorePendingDownloads);
+  onMount(() => {
+    void (async () => {
+      await restoreJobs();
+      await restorePendingDownloads();
+      await checkFailedDownloads();
+    })();
+  });
 
   async function pasteOrDownload() {
     const fromClip = !urlInput;
@@ -426,7 +465,10 @@
       case "download-error": {
         const cancelledInfo = cancelled.get(event.id);
         const task = tasks.find((t) => t.id === event.id) ?? cancelledInfo?.task;
-        if (event.value.toLowerCase().includes("cancelled")) {
+        const isCancelled =
+          cancelled.has(event.id) ||
+          event.value.trim().toLowerCase() === "download cancelled";
+        if (isCancelled) {
           const url = task?.url ?? cancelledInfo?.url ?? event.id;
           const entry = { url, task };
           cancelled.set(event.id, entry);
@@ -688,6 +730,7 @@
   {:else if isWebLayout}
     <WebHome
       bind:urlInput
+      bind:urlInputEl
       onSubmit={pasteOrDownload}
       {tasks}
       bind:history
@@ -741,6 +784,7 @@
               >
                 <Input
                   placeholder="Enter URL"
+                  bind:ref={urlInputEl}
                   bind:value={urlInput}
                   class="pr-10 h-11 bg-muted/30 focus-visible:ring-1"
                 />

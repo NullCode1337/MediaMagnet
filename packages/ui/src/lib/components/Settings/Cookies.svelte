@@ -38,8 +38,11 @@
       });
       if (selected) {
         cookieRawContent = await transport.readTextFile(selected);
-        cookieDomain =
-          selected.split(/[\\/]/).pop()?.split(".")[0]?.toLowerCase() ?? "";
+        const file = selected.split(/[\\/]/).pop() ?? "";
+        cookieDomain = file
+          .replace(/\.(txt|json|cookies)$/i, "")
+          .replace(/^www\./i, "")
+          .toLowerCase();
         toast("Added cookie information to editor");
       }
     } catch (e) {
@@ -53,17 +56,36 @@
       return { valid: false, error: "Cookie content cannot be empty" };
     if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
       try {
-        JSON.parse(trimmed);
-        return { valid: true };
+        const parsed: unknown = JSON.parse(trimmed);
+        const items = Array.isArray(parsed)
+          ? parsed
+          : parsed && typeof parsed === "object" && "cookies" in parsed
+            ? (parsed as { cookies: unknown }).cookies
+            : [parsed];
+        const ok =
+          Array.isArray(items) &&
+          items.length > 0 &&
+          items.every(
+            (c) =>
+              c &&
+              typeof c === "object" &&
+              ("domain" in c || "name" in c),
+          );
+        return ok
+          ? { valid: true }
+          : { valid: false, error: "JSON contains no valid cookie entries" };
       } catch (e) {
-        return { valid: false, error: e as string };
+        return { valid: false, error: String(e) };
       }
     }
-    const lines = trimmed.split("\n");
-    if (
-      lines.some((l) => l.includes("# Netscape") || l.split("\t").length >= 7)
-    )
-      return { valid: true };
+    const ok = trimmed.split(/\r?\n/).some((line) => {
+      const s = line.trim();
+      if (!s) return false;
+      if (s.startsWith("#") && !s.toLowerCase().startsWith("#httponly_"))
+        return false;
+      return line.split("\t").length === 7;
+    });
+    if (ok) return { valid: true };
     return {
       valid: false,
       error: "Content must be valid JSON or Netscape format",

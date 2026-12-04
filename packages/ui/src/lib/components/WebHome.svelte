@@ -24,6 +24,7 @@
 
   let {
     urlInput = $bindable(""),
+    urlInputEl = $bindable<HTMLInputElement | null>(null),
     onSubmit,
     tasks,
     history = $bindable([]),
@@ -36,6 +37,7 @@
     onAddTask,
   }: {
     urlInput: string;
+    urlInputEl: HTMLInputElement | null;
     onSubmit: () => void;
     tasks: DownloadTask[];
     history: HistoryItem[];
@@ -49,7 +51,6 @@
   } = $props();
 
   let settingsOpen = $state(false);
-  let inputEl = $state<HTMLInputElement | null>(null);
   let view = $state<"downloads" | "history">("downloads");
   let progressOpen = $state(false);
 
@@ -61,7 +62,7 @@
   function showDownloads(focus = false) {
     view = "downloads";
     progressOpen = false;
-    if (focus) inputEl?.focus();
+    if (focus) urlInputEl?.focus();
   }
 </script>
 
@@ -143,7 +144,7 @@
           >
             <div class="flex w-full items-center gap-2">
               <Input
-                bind:ref={inputEl}
+                bind:ref={urlInputEl}
                 bind:value={urlInput}
                 placeholder="Enter URLs here"
                 autocomplete="off"
