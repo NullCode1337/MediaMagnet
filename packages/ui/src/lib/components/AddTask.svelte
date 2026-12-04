@@ -370,6 +370,12 @@
   <Dialog.Root bind:open>
     <Dialog.Content
       showCloseButton={false}
+      onInteractOutside={(e) => {
+        const target = e.target as Element | null;
+        if (isFullscreen || target?.closest?.("[data-titlebar]")) {
+          e.preventDefault();
+        }
+      }}
       class="w-[calc(100%-10rem)]! gap-0 overflow-hidden rounded-[20px] bg-background p-0 shadow-[0_28px_90px_-30px_rgb(0_0_0/0.65)] ring-1 ring-foreground/5 sm:max-w-275! lg:h-[min(82vh,820px)] lg:grid-rows-[auto_minmax(0,1fr)]"
     >
       <Dialog.Header class="px-5 pb-3 pt-5">
