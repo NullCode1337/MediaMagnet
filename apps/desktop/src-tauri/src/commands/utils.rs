@@ -21,28 +21,37 @@ pub fn updater_supported() -> bool {
 }
 
 #[tauri::command]
-pub fn check_download_path(path: String) -> Result<(), String> {
-    if path.trim().is_empty() || path.trim().eq_ignore_ascii_case("default") {
+pub async fn check_download_path(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || validate_download_path(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn validate_download_path(path: &str) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
         return Ok(());
     }
 
-    let dir = Path::new(&path);
-
-    if let Err(e) = std::fs::create_dir_all(dir) {
-        return Err(format!("cannot create directory: {e}"));
-    }
-
-    let meta = std::fs::metadata(dir).map_err(|e| format!("cannot access path: {e}"))?;
-
-    if !meta.is_dir() {
+    let dir = Path::new(trimmed);
+    if dir.exists() && !dir.is_dir() {
         return Err("path is not a directory".to_string());
     }
 
-    let write = dir.join(".mediamagnet-write-test");
-    match std::fs::File::create(&write) {
+    // Probe the nearest existing ancestor so validation never creates empty folders.
+    let probe_dir = dir
+        .ancestors()
+        .find(|p| !p.as_os_str().is_empty() && p.exists())
+        .ok_or_else(|| "cannot access path: parent directory does not exist".to_string())?;
+    if !probe_dir.is_dir() {
+        return Err("path is not a directory".to_string());
+    }
+
+    let test = probe_dir.join(format!(".mediamagnet-write-test-{}", std::process::id()));
+    match std::fs::File::create(&test) {
         Ok(file) => {
             drop(file);
-            let _ = std::fs::remove_file(&write);
+            let _ = std::fs::remove_file(&test);
             Ok(())
         }
         Err(e) => Err(format!("no write permission: {e}")),
@@ -136,4 +145,26 @@ pub fn reset_python_deps(app: State<'_, App>) -> Result<(), String> {
     app.runtime
         .reset_python_overlay()
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_download_path;
+
+    #[test]
+    fn check_download_path_does_not_create_missing_dirs() {
+        let root = std::env::temp_dir().join(format!("mm-path-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let nested = root.join("nested").join("MediaMagnet");
+        validate_download_path(nested.to_str().unwrap()).unwrap();
+        assert!(!root.join("nested").exists());
+
+        let file = root.join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(validate_download_path(file.to_str().unwrap()).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -29,17 +29,27 @@ fn sys_is_24h() -> bool {
 
 #[cfg(target_os = "linux")]
 fn sys_is_24h() -> bool {
-    // GNOME explicit toggle
-    if let Ok(o) = std::process::Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "clock-format"])
-        .output()
-    {
-        let s = String::from_utf8_lossy(&o.stdout);
-        if s.contains("12h") {
-            return false;
-        }
-        if s.contains("24h") {
-            return true;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static NO_GSETTINGS: AtomicBool = AtomicBool::new(false);
+
+    if !NO_GSETTINGS.load(Ordering::Relaxed) {
+        match std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "clock-format"])
+            .output()
+        {
+            Ok(o) => {
+                let s = String::from_utf8_lossy(&o.stdout);
+                if s.contains("12h") {
+                    return false;
+                }
+                if s.contains("24h") {
+                    return true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                NO_GSETTINGS.store(true, Ordering::Relaxed);
+            }
+            Err(_) => {}
         }
     }
     // fallback: LC_TIME t_fmt
@@ -56,6 +66,8 @@ fn sys_is_24h() -> bool {
 }
 
 #[tauri::command]
-pub fn is_24h() -> bool {
-    sys_is_24h()
+pub async fn is_24h() -> bool {
+    tauri::async_runtime::spawn_blocking(sys_is_24h)
+        .await
+        .unwrap_or(true)
 }

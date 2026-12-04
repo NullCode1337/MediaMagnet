@@ -43,19 +43,6 @@ pub fn init(app: &AppHandle) {
         }
     );
 
-    let links_json = app_data_dir.join("links.json");
-    match std::fs::read_to_string(&links_json) {
-        Ok(content) if serde_json::from_str::<serde_json::Value>(&content).is_ok() => {
-            println!("[MediaMagnet][Init] Valid links.json file found!");
-        }
-        _ => {
-            if links_json.exists() {
-                println!("[MediaMagnet][Init] Corrupted data file, recreating...");
-            }
-            let _ = std::fs::write(&links_json, b"[]");
-        }
-    }
-
     let host = DesktopHost { app: app.clone() };
     let sink: SharedEventSink = Arc::new(TauriEventSink::new(app.clone()));
     let runtime = Arc::new(ToolRuntime::new(RuntimeConfig {
