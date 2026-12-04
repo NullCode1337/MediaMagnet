@@ -33,7 +33,6 @@
     cancelTask,
     stopAllDownloads,
     retryDownload,
-    currentPlatform,
     onAddTask,
   }: {
     urlInput: string;
@@ -46,7 +45,6 @@
     cancelTask: (id: string, url: string) => void;
     stopAllDownloads: () => void;
     retryDownload: (url: string, options?: DownloadOptions) => void;
-    currentPlatform: string;
     onAddTask: () => void;
   } = $props();
 
@@ -367,7 +365,6 @@
   <SettingsDialog
     bind:menuOpen={settingsOpen}
     isCollapsed={false}
-    {currentPlatform}
     triggerClass="sr-only"
   />
 </div>

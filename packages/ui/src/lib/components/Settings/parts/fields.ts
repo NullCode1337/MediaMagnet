@@ -197,6 +197,7 @@ export function ytDlpSections(
           type: "textarea",
           id: "yt_output_template",
           label: "Output Template",
+          descriptionNode: outputTemplateDescription,
           presets: YT_OUTPUT_PRESETS,
           value: config.yt_output_template,
           onchange: (v: string) => update({ yt_output_template: v }),

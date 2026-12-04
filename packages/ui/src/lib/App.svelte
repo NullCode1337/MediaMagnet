@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { SvelteMap, SvelteSet } from "svelte/reactivity";
   import { ModeWatcher, mode } from "mode-watcher";
   import { randomId } from "@mediamagnet/api";
   import type {
@@ -47,8 +48,8 @@
 
   let tasks = $state<DownloadTask[]>([]);
   let history = $state<HistoryItem[]>([]);
-  const cancelled = new Map<string, { url: string; task?: DownloadTask }>();
-  const cancelling = new Set<string>();
+  const cancelled = new SvelteMap<string, { url: string; task?: DownloadTask }>();
+  const cancelling = new SvelteSet<string>();
 
   let failedOpen = $state(false);
   let failedUrls = $state<string[]>([]);
@@ -202,8 +203,8 @@
           overrides: null,
         }));
       if (active.length > 0) tasks = [...active, ...tasks];
-    } catch {
-
+    } catch (err) {
+      console.error("[MediaMagnet] failed to restore jobs:", err);
     }
   }
 
@@ -739,7 +740,6 @@
       cancelTask={cancelDownload}
       {stopAllDownloads}
       {retryDownload}
-      {currentPlatform}
       onAddTask={() => (addTaskOpen = true)}
     />
   {:else}
@@ -895,7 +895,7 @@
             <div
               class="w-full h-full max-h-full shrink-0 overflow-hidden bg-background"
             >
-              <Settings isCollapsed={true} {currentPlatform} />
+              <Settings isCollapsed={true} />
             </div>
           </div>
 

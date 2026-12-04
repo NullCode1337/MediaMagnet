@@ -6,7 +6,6 @@
     HardDrive,
     FolderOpen,
     Download,
-    CirclePlus,
     Plus,
     ListPlus,
     Settings,
@@ -226,7 +225,7 @@
       {/if}
 
       <div class="hidden sm:block">
-        <SettingsDialog {isCollapsed} bind:menuOpen {currentPlatform} />
+        <SettingsDialog {isCollapsed} bind:menuOpen />
       </div>
     </nav>
   </div>

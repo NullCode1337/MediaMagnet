@@ -18,6 +18,7 @@
     "build:server": "bun run --cwd apps/web build && cargo build --release -p mm-server --bin mediamagnet-server",
     "package:server": "bash scripts/package-server.sh",
     "check": "bun run --cwd apps/web check && bun run --cwd packages/client check",
+    "lint": "eslint -c apps/web/eslint.config.js apps/web/src packages/ui/src packages/api/src packages/client/src",
     "generate:api": "bun run --cwd packages/client generate",
     "tauri": "bun run --cwd apps/desktop tauri"
   },

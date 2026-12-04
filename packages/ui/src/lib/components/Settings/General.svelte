@@ -11,8 +11,6 @@
   import { Slider } from "bits-ui";
   import { mode, setMode, userPrefersMode } from "mode-watcher";
 
-  let { currentPlatform }: { currentPlatform: string } = $props();
-
   const isDesktop = transport.kind === "desktop";
 
   let pendingAccent = $state<Accent | null>(null);

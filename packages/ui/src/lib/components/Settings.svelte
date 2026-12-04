@@ -21,7 +21,6 @@
   let {
     menuOpen = $bindable(false),
     isCollapsed,
-    currentPlatform,
     triggerClass = undefined,
   } = $props();
   let activeTab = $state("general");
@@ -273,7 +272,7 @@
             : ''}"
         >
           {#if activeTab === "general"}
-            <GeneralTab {currentPlatform} />
+            <GeneralTab />
           {:else if activeTab === "downloads"}
             <DownloadsTab {selectDirectory} />
           {:else if activeTab === "cookies"}
